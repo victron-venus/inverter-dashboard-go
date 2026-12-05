@@ -150,7 +150,8 @@ func TestPinnedOTLPEnvironmentSemantics(t *testing.T) {
 		{name: "scheme-less-traces-endpoint", env: map[string]string{"CERTIFICATE": rootA.certPath, "TRACES_ENDPOINT": "//ignored.example/base"}, wantExport: true},
 		{name: "malformed-endpoint", env: map[string]string{"CERTIFICATE": rootA.certPath, "ENDPOINT": "http://[::1"}, wantExport: true},
 		{name: "traces-endpoint-https", env: map[string]string{"CERTIFICATE": rootA.certPath, "ENDPOINT": "http://ignored.example/base", "TRACES_ENDPOINT": "https://ignored.example/traces"}, wantExport: true},
-		{name: "insecure-overrides-https-endpoint", plainHTTP: true, env: map[string]string{"TRACES_ENDPOINT": "https://ignored.example/traces", "INSECURE": "true"}, wantExport: true},
+		{name: "https-endpoint-overrides-insecure", plainHTTP: true, env: map[string]string{"TRACES_ENDPOINT": "https://ignored.example/traces", "INSECURE": "true"}},
+		{name: "https-endpoint-stays-tls-with-insecure", env: map[string]string{"TRACES_ENDPOINT": "https://ignored.example/traces", "CERTIFICATE": rootA.certPath, "INSECURE": "true"}, wantExport: true},
 		{name: "explicit-http-overrides-env-false", env: map[string]string{"TRACES_INSECURE": "false"}, insecure: true, wantExport: true},
 		{name: "http-with-ca-rejected-at-start", env: map[string]string{"CERTIFICATE": rootA.certPath}, insecure: true, wantInitError: true},
 	}
