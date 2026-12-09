@@ -35,14 +35,14 @@ func TestSnapshotToStateCoreTiles(t *testing.T) {
 	if st.InverterState != "Bulk" {
 		t.Errorf("inverter_state = %q, want Bulk", st.InverterState)
 	}
-	if st.BatteryPower != 1349.7 {
-		t.Errorf("battery_power = %v, want 1349.7 (system)", st.BatteryPower)
+	if st.BatteryPower != 1258.4 {
+		t.Errorf("battery_power = %v, want 1258.4 (SmartShunt)", st.BatteryPower)
 	}
-	if st.BatteryCurrent != 25.2 {
-		t.Errorf("battery_current = %v, want 25.2", st.BatteryCurrent)
+	if st.BatteryCurrent != 23.5 {
+		t.Errorf("battery_current = %v, want 23.5", st.BatteryCurrent)
 	}
-	if st.BatterySOC != 61 {
-		t.Errorf("battery_soc = %v, want measured 61", st.BatterySOC)
+	if st.BatterySOC != 94 {
+		t.Errorf("battery_soc = %v, want voltage estimate 94", st.BatterySOC)
 	}
 	if len(st.Batteries) != 2 {
 		t.Errorf("batteries len = %d, want 2", len(st.Batteries))
@@ -84,15 +84,15 @@ func TestSnapshotToStateWaterEVLoads(t *testing.T) {
 	if st.EVPower != 3200 {
 		t.Errorf("ev_power = %v, want 3200", st.EVPower)
 	}
-	if st.Loads["Oven"] != 420.0 {
-		t.Errorf("loads Oven = %v, want 420", st.Loads["Oven"])
+	if st.Loads["81"] != 420.0 {
+		t.Errorf("loads Oven = %v, want 420", st.Loads["81"])
 	}
 }
 
-func TestBankPrefersSelectedSystemMeasurements(t *testing.T) {
+func TestBankPrefersSmartShuntVoltageEstimate(t *testing.T) {
 	st := SnapshotToState(loadFixture(t, "snapshot_core.json"), MapOptions{})
-	if st.BatteryVoltage != 52.15 || st.BatteryCurrent != 25.2 || st.BatteryPower != 1349.7 || st.BatterySOC != 61 {
-		t.Fatalf("bank measurements not from system: %+v", st)
+	if st.BatteryVoltage != 53.55 || st.BatteryCurrent != 23.5 || st.BatteryPower != 1258.4 || st.BatterySOC != 94 {
+		t.Fatalf("bank measurements not from SmartShunt: %+v", st)
 	}
 }
 
@@ -153,6 +153,80 @@ func TestSnapshotToStatePlatformNotifications(t *testing.T) {
 	if n.Body != "Lynx Smart BMS" {
 		t.Errorf("body = %q", n.Body)
 	}
+	if n.Ts != "2025-09-11T00:20:00Z" {
+		t.Errorf("source event timestamp = %q", n.Ts)
+	}
+}
+
+func TestGatewayReplayNotificationEventTime(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  string
+	}{
+		{1791226020, "2026-10-05T18:47:00Z"},
+		{"1791226020", "2026-10-05T18:47:00Z"},
+		{253402300799.0, "9999-12-31T23:59:59Z"},
+		{nil, ""}, {true, ""}, {0, ""}, {-1, ""},
+		{1791226020.5, ""}, {"invalid", ""}, {"NaN", ""}, {253402300800.0, ""},
+	} {
+		platform := map[string]any{
+			"0/Notifications/1/Description": "Internal failure",
+			"0/Notifications/1/DateTime":    tc.value,
+			"0/Notifications/1/Active":      true,
+		}
+		payload, err := json.Marshal(map[string]any{"platform": platform})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snap Snapshot
+		if err := json.Unmarshal(payload, &snap); err != nil {
+			t.Fatal(err)
+		}
+		// IGW polling, including after reconnect, maps the same snapshot again.
+		for range 2 {
+			got := SnapshotToState(&snap, MapOptions{}).Notifications
+			if len(got) != 1 || got[0].Ts != tc.want {
+				t.Fatalf("DateTime %v mapped to %+v, want source time %q", tc.value, got, tc.want)
+			}
+		}
+	}
+	var snap Snapshot
+	if err := json.Unmarshal([]byte(`{"platform":{"0/Notifications/1/Description":"Partial replay"}}`), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if got := SnapshotToState(&snap, MapOptions{}).Notifications; len(got) != 1 || got[0].Ts != "" {
+		t.Fatalf("missing DateTime must remain unknown: %+v", got)
+	}
+}
+
+func TestGatewayInactiveUnacknowledgedWarningsRemainVisible(t *testing.T) {
+	for _, inactive := range []any{false, 0} {
+		platform := map[string]any{
+			"0/Notifications/1/Description":  "Internal failure",
+			"0/Notifications/1/DeviceName":   "JBD Battery Chain 1",
+			"0/Notifications/1/DateTime":     1791226020,
+			"0/Notifications/1/Active":       inactive,
+			"0/Notifications/1/Acknowledged": false,
+			"0/Notifications/1/Silenced":     true,
+			"0/Notifications/2/Description":  "Acknowledged history",
+			"0/Notifications/2/Active":       inactive,
+			"0/Notifications/2/Acknowledged": true,
+		}
+		payload, err := json.Marshal(map[string]any{"platform": platform})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snap Snapshot
+		if err := json.Unmarshal(payload, &snap); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			got := SnapshotToState(&snap, MapOptions{}).Notifications
+			if len(got) != 1 || got[0].Title != "Internal failure" || got[0].Ts != "2026-10-05T18:47:00Z" {
+				t.Fatalf("inactive unacknowledged warning disappeared or acknowledged history shown: %+v", got)
+			}
+		}
+	}
 }
 
 func TestSnapshotToStateAlarmFallbackWhenNoPlatform(t *testing.T) {
@@ -164,6 +238,9 @@ func TestSnapshotToStateAlarmFallbackWhenNoPlatform(t *testing.T) {
 	}
 	found := false
 	for _, n := range st.Notifications {
+		if n.Ts != "" {
+			t.Errorf("raw alarm received an invented time: %q", n.Ts)
+		}
 		if n.Level == "alarm" || n.Level == "warning" {
 			found = true
 			if !strings.HasPrefix(n.ID, "victron-") {
@@ -182,5 +259,31 @@ func TestMapDashboardActionAliases(t *testing.T) {
 	}
 	if name, ok := MapDashboardAction("acknowledge_victron_banner"); !ok || name != "acknowledge_all_notifications" {
 		t.Fatalf("acknowledge_victron_banner -> %q ok=%v", name, ok)
+	}
+}
+
+func TestGatewayPushSeverityMustBeExplicitWithoutChangingBanner(t *testing.T) {
+	snap := &Snapshot{Platform: map[string]json.RawMessage{
+		"0/Notifications/0/Description": json.RawMessage(`"new alarm"`),
+		"0/Notifications/0/DateTime":    json.RawMessage(`1791226800`),
+	}}
+	for _, kind := range []string{"", `null`, `0.5`, `99`, `true`, `"0"`, `0`, `1`, `2`} {
+		if kind == "" {
+			delete(snap.Platform, "0/Notifications/0/Type")
+		} else {
+			snap.Platform["0/Notifications/0/Type"] = json.RawMessage(kind)
+		}
+		st := SnapshotToState(snap, MapOptions{})
+		if len(st.Notifications) != 1 {
+			t.Fatal("banner lost")
+		}
+		wantIncomplete := kind != "0" && kind != "1" && kind != "2"
+		if st.Notifications[0].PushIncomplete != wantIncomplete {
+			t.Fatal("push severity inferred", kind)
+		}
+		raw, err := json.Marshal(st.Notifications)
+		if err != nil || strings.Contains(string(raw), "PushIncomplete") {
+			t.Fatal("private push metadata leaked")
+		}
 	}
 }

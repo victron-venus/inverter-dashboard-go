@@ -4,7 +4,8 @@
     "ci.yml",
     "codeql-analysis.yml",
     "go-security.yml",
-    "trivy-fs.yml"
+    "trivy-fs.yml",
+    "dependency-review.yml"
   ],
   "artifact_pattern": "release-assets*",
   "local_checks": [
@@ -55,6 +56,40 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "5671b9a05817576a8ae6bd69cacfb3202c60ad0a"
+    "toolkit_revision": "74bffa9272cdead992a32463b72c5befb412cd96",
+    "required_build_receipts": [
+      "release-inputs-container.json",
+      "release-inputs-linux-amd64.json",
+      "release-inputs-linux-arm64.json",
+      "release-inputs-macos-intel.json",
+      "release-inputs-macos-silicon.json",
+      "release-inputs-raspberry-pi3.json",
+      "release-inputs-browser-qualification.json"
+    ]
+  },
+  "single_entry_ci": true,
+  "release_notes": "CHANGELOG.md",
+  "toolkit_revision": "74bffa9272cdead992a32463b72c5befb412cd96",
+  "fuzzing": {
+    "toolkit_ref": "74bffa9272cdead992a32463b72c5befb412cd96"
+  },
+  "change_scope": {
+    "documentation_paths": [
+      "GOVERNANCE.md",
+      "README-CHECKLIST.md",
+      "README-NPM.md",
+      "README.de.md",
+      "README.fr.md",
+      "README.nl.md",
+      "README.ru.md",
+      "README.uk.md"
+    ],
+    "required_paths": [
+      "CHANGELOG.md"
+    ],
+    "always_validate_workflows": [
+      "codeql-analysis.yml",
+      "trivy-fs.yml"
+    ]
   }
 }

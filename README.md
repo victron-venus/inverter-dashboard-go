@@ -1,146 +1,109 @@
-# Inverter Dashboard (Go)
+# Inverter Dashboard Go
 
-[![Docker Hub](https://img.shields.io/docker/v/alvit/inverter-dashboard-go?label=Docker%20Hub&logo=docker)](https://hub.docker.com/r/alvit/inverter-dashboard-go)
-[![Docker Pulls](https://img.shields.io/docker/pulls/alvit/inverter-dashboard-go?label=Docker%20Pulls&logo=docker)](https://hub.docker.com/r/alvit/inverter-dashboard-go)
-[![CI](https://github.com/victron-venus/inverter-dashboard-go/actions/workflows/ci.yml/badge.svg)](https://github.com/victron-venus/inverter-dashboard-go/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![GitHub last commit](https://img.shields.io/github/last-commit/victron-venus/inverter-dashboard-go)](https://github.com/victron-venus/inverter-dashboard-go/commits/main)
-[![Maintenance](https://img.shields.io/badge/Maintained%3F-yes-green.svg)](https://github.com/victron-venus/inverter-dashboard-go/graphs/commit-activity)
-[![Go 1.26.6+](https://img.shields.io/badge/Go-1.26.6+-blue.svg)](https://go.dev/)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15568/badge)](https://www.bestpractices.dev/projects/15568)
 
+[![Fuzzing: RC only](https://img.shields.io/badge/Fuzzing-RC%20only-blue)](docs/fuzzing.md)
 
----
+[English](README.md) · [Русский](README.ru.md) · [Українська](README.uk.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Nederlands](README.nl.md)
 
-⭐ **If this project helps you, please star it!** Stars help others discover it and motivate continued development.
+A Go server for a Victron installation, with the shared Vue dashboard embedded in its executable. It reads native Cerbo MQTT telemetry or an HTTPS inverter-gateway (IGW), adds optional Home Assistant data, and exposes controls only when their source and capabilities permit them.
 
----
+This is a Go application: Node.js and npm are not required to run it. The browser UI is maintained in [inverter-dashboard-vue](https://github.com/victron-venus/inverter-dashboard-vue); the Python server is [inverter-dashboard](https://github.com/victron-venus/inverter-dashboard).
 
-Remote web dashboard for Victron inverter control, rewritten in Go for better performance and deployment.
+[![Historical Vue v2.2.9 interface illustration with synthetic demonstration data](docs/images/app-hero.png)](docs/images/vue-demo.jpg)
 
-**Recommended for Cerbo GX** — single binary, minimal memory, same UI assets as the Python dashboard.
+*Historical Vue v2.2.9 interface illustration with synthetic demonstration data. Click for the original screenshot.*
 
-The Python stack **[inverter-dashboard](https://github.com/victron-venus/inverter-dashboard)** (`alvit/inverter-dashboard` on Docker Hub) suits NAS/Docker deployments. For a native desktop/mobile app, see **[inverter-desktop](https://github.com/victron-venus/inverter-desktop)**.
+[Artwork source and regeneration](docs/images/README.md).
 
----
+![Architecture: native MQTT or HTTPS gateway feeds the Go server; optional Home Assistant, private persistent storage and a browser complete the system.](docs/assets/architecture.svg)
 
-## Project Role
+The illustrated [process and results guide](docs/process-and-results.md) explains the update stages, the HA polling-duration regression and the Home mapping contract. It separates source-test results from official release, deployment and browser acceptance.
 
-**This is the production web dashboard.** Features: real-time MQTT/WebSocket, Docker Hub deployment, Home Assistant integration, multi-arch binaries.
+## What it provides
 
-| Use Case | Recommended |
-|----------|-------------|
-| Cerbo GX / embedded | **inverter-dashboard-go** (this) — single binary, minimal footprint |
-| Docker / NAS | [inverter-dashboard](https://github.com/victron-venus/inverter-dashboard) — Python/FastAPI (`alvit/inverter-dashboard`) |
-| Native desktop/mobile | [inverter-desktop](https://github.com/victron-venus/inverter-desktop) — Rust/Tauri app with offline support |
-| Building custom dashboards | [inverter-dashboard-vue](https://github.com/victron-venus/inverter-dashboard-vue) — shared Vue 3 component library |
+- Live grid, battery, PV, consumption, water and EV information, subject to the native services and instances installed on your system.
+- Controller-provided daily statistics, grid energy coverage, forecasts and tariff information. Missing readings remain unknown; the dashboard does not create historical coverage that the source did not supply.
+- Capability-gated ESS selection, controller switches, water modes, persistent setpoint override and tariff editing. Source changes and stale observations invalidate command permission.
+- Optional Home Assistant switches, active appliances, covers, media players, scenes, number controls, sensors and weather. Home buttons come from your configuration, including labels, order and enabled state.
+- Native warning/alarm lifecycle and original occurrence times, with exact local timestamps and relative ages in the shared UI.
+- Opt-in encrypted Web Push, including delivery while tabs are closed on supported browsers. Delivery still depends on the browser, provider, network and OS notification settings.
+- Persistent dashboard settings, authenticated HTTP/WebSocket access, `/health` and Prometheus `/metrics`.
 
-## Architecture
+Feature availability is not a promise that every Desktop function or every firmware supports every control. See [operation and safety](docs/operations.md) for the boundaries.
 
-```mermaid
-flowchart TD
-    subgraph Venus["Venus OS (Cerbo GX)"]
-        INV["inverter-control"]
-        DP["dbus-pump (water)"]
-        MQTT["MQTT Broker"]
-    end
+## Install and start
 
-    subgraph Dashboard["Dashboard (Go Binary)"]
-        MQTT_SUB["MQTT Client"]
-        WS["WebSocket Server"]
-        WS --> UI["HTML/CSS/JS\nAssets"]
-    end
+For a packaged installation, choose an explicit version and platform from [Releases](https://github.com/victron-venus/inverter-dashboard-go/releases), verify its published checksums and provenance, and follow the release notes. Beta/nightly/RC artifacts are previews. The committed base version is in [VERSION](VERSION); a package can have a longer candidate version.
 
-    INV -->|"inverter/state"| MQTT
-    DP -.->|"N/&lt;portal&gt;/tank/21/Level<br/>N/&lt;portal&gt;/pump/*/State"| MQTT
-    MQTT -->|"subscribe"| MQTT_SUB
-    MQTT_SUB --> WS
-    WS --> BROWSER["Browser"]
+To build from source, use the toolchain selected by [go.mod](go.mod): Go 1.27.3,
+with the Go 1.26.10 module baseline preserved.
 
-    style MQTT_SUB fill:#00ADD8,color:#fff
-    style WS fill:#00ADD8,color:#fff
+```sh
+git clone https://github.com/victron-venus/inverter-dashboard-go.git
+cd inverter-dashboard-go
+go mod download
+go build -trimpath -ldflags "-X main.Version=$(cat VERSION)" -o inverter-dashboard .
+./inverter-dashboard --version
+cp config.yaml.example config.yaml
+chmod 600 config.yaml
 ```
 
-### Direct Cerbo telemetry
+**Edit `config.yaml` before starting.** Set your MQTT host and portal ID, or configure IGW. The example binds the web server to loopback and contains deliberately non-working example domains. Configure `DASHBOARD_SECRET` through your service's private environment before exposing the server. Then start from the directory containing your configuration:
 
-The dashboard reads `N/<portal>/...` notifications directly from the Cerbo broker.
-`inverter-control` supplies controller statistics, forecast, ESS mode and control flags;
-it is not required to relay grid, consumption, battery, solar, circuits, water or EV telemetry.
+```sh
+./inverter-dashboard
+```
 
-Set `cerbo.portal_id` / `CERBO_PORTAL_ID` to the GX VRM portal ID for reliable startup.
-With an empty ID the dashboard discovers one portal from native MQTT traffic (the
-legacy `inverter/portal` topic is also accepted). Modern Venus notifications are not
-retained: a quiet broker may produce no discovery traffic until another client sends
-keepalive. In that case configure the portal ID. Multiple GX systems must use an
-explicit ID; foreign portals never overwrite the selected installation.
+The server reads `config.yaml` from its **working directory**. There is no `--config` flag. The example serves HTTP on `127.0.0.1:8080`; use a trusted HTTPS reverse proxy for remote access and Web Push. Native TLS is available with both `--ssl-cert` and `--ssl-key`.
 
-After subscribing, an empty `R/<portal>/keepalive` requests the complete snapshot.
-Every 45 seconds a `suppress-republish` keepalive maintains streaming without replaying
-all values. Clean-session reconnects reinstall subscriptions, invalidate the old device
-inventory and request a new snapshot. No wildcard request topics are published.
+For containers, read [the container and persistence instructions](docs/operations.md#containers-and-persistence). The image works in `/app`, so the configuration file belongs at `/app/config.yaml` unless you explicitly change its working directory. A directory mounted only at `/app/config` is not automatically read.
 
-Systemcalc supplies consumption and preferred grid/battery aggregates. Grid-meter
-phases are the grid fallback; VE.Bus active-input power is used only when systemcalc
-identifies that input as grid/shore, never for generator/output power. All three phases
-are included. Battery SOC uses measured `/Soc`; pack voltage is not converted into an
-installation-specific SOC estimate. With no system battery measurement, an explicitly
-selected battery instance or one unambiguous battery service is used. Device details
-include names, serials, current, power, SOC, time-to-go, temperature and cell extremes
-when the service publishes them.
+## Configure your installation
 
-Solar uses MPPT yield power (or DC power / voltage × current) plus AC PV power.
-Explicit device AC totals take precedence over phase sums. `mppt_total` and the legacy
-`pv_total` alias are DC solar watts; `pv_inverter_total` is AC solar watts. Direct solar
-totals never combine a fresh component with a stale controller component. AC load names
-remain compatible with saved household configuration; duplicate names gain an instance suffix.
+Start with [config.yaml.example](config.yaml.example) and the [configuration reference](docs/configuration.md).
 
-Zero/false readings and empty device collections are transmitted to the browser.
-`telemetry_available` distinguishes a real zero from a field that has never arrived or
-was invalidated. JSON `null` invalidates a path and recomputes available direct fallbacks;
-an empty MQTT payload removes the service. Once direct telemetry owns a field, old
-controller payloads cannot resurrect it. Device entries have their own availability maps.
-Gateway snapshots use the same reducer and units as the direct MQTT path.
+See [connection recovery and invalid source data](docs/runtime-recovery.md) for
+reconnect behavior, delayed notification fencing and Home Assistant validation.
 
-### Water system
+- **MQTT:** set `mqtt.host` and `cerbo.portal_id`. An explicit portal bootstraps a quiet broker; passive discovery needs incoming native traffic. Native keepalive and configured water-mode refresh run every 20 seconds.
+- **IGW:** configure an HTTPS URL and credentials. An empty YAML `mqtt.host` with IGW enabled selects gateway-only operation. With both configured, MQTT is preferred and IGW provides failover; recovery probes run approximately every 60 seconds.
+- **Home Assistant:** configure its URL, token and a `switch_entities` mapping keyed by stable names. An empty mapping (`{}`) means no Home buttons. There is no personal entity list to copy from this repository. Preserve your existing inventory when upgrading; do not replace it with the example.
+- **Settings:** set `INVERTER_DASHBOARD_SETTINGS_FILE` to a writable persistent path, for example `/var/lib/inverter-dashboard/settings/dashboard_settings.json`. The default is `dashboard_settings.json` in the working directory. Connection changes require a restart; visibility settings apply to subsequent state updates.
+- **Web Push:** set `WEB_PUSH_ENABLED=true` and an absolute, private, persistent `WEB_PUSH_DATA_DIR`. Then opt in from a supported browser over HTTPS. See [notifications](docs/web-push.md) before choosing storage or enabling replicas.
 
-Water data comes **exclusively** from [dbus-pump](https://github.com/victron-venus/dbus-pump)
-via Cerbo MQTT — no Home Assistant involved. Enable it in the `cerbo:` section of `config.yaml`
-(or `CERBO_PORTAL_ID` env); instances (`tank_instance` / `pump_instance` / `valve_instance`,
-defaults 21/1/2) must match dbus-pump's `local_config.py`. Valve/pump automation lives in
-dbus-pump. Tank `/Level` is already a percentage, including values below 1%.
-`/Mode` exposes auto / forced-on / forced-off status separately from running state.
-The water controls write `W/<portal>/pump/<configured instance>/Mode` with
-`{"value":0|1|2}` only on a live direct MQTT connection and after that device has
-published a valid `/Mode`. Commands are not retained or queued; the UI waits for Cerbo
-readback. Gateway transport displays water telemetry without enabling these writes.
+Precedence is field-specific, not a universal “environment always wins” rule. YAML overrides ordinary MQTT/web defaults; explicitly set `GATEWAY_*` variables override gateway YAML; CLI overrides follow; saved MQTT/HA connection settings are applied last. See the [full explanation](docs/configuration.md#configuration-precedence).
 
-### EV data
+## Controls and trust
 
-EV data comes **exclusively** from [dbus-ev](https://github.com/victron-venus/dbus-ev) (vehicle) and
-[dbus-evcharger](https://github.com/victron-venus/dbus-evcharger) (charger) via Cerbo MQTT — no Home Assistant involved.
-Enable it in the `cerbo:` section of `config.yaml` (or `CERBO_PORTAL_ID` env); instances
-(`ev_instance` / `evcharger_instance`, defaults 22/40) must match dbus-ev and dbus-evcharger's
-`local_config.py`.
+Set `DASHBOARD_SECRET` and keep the service on a trusted network. Without that variable the application does not authenticate dashboard access. There is no separate read-only user role. `/health`, `/metrics` and designated static resources are public at the application layer; restrict them at your ingress as appropriate.
 
-| Dashboard field | MQTT topic |
-|---|---|
-| `car_soc` | `N/<portal>/ev/<i>/Soc` |
-| `ev_charging_kw` | `N/<portal>/evcharger/<i>/Ac/Power` (W → kW) |
-| `ev_power` | `N/<portal>/ev/<i>/Ac/Power` (W) |
+The backend checks configured targets, current source ownership and fresh observations before dispatch. Retained telemetry can be displayed but does not grant fresh command permission. A queued or accepted request is not proof of physical completion: check authoritative telemetry and the device's state.
 
-Car status (SOC, charging power) comes from dbus-ev; wallbox power from dbus-evcharger.
-The dashboard is read-only.
+**DRY is not a global safety lock.** Persistent setpoint override set/clear follows the controller's documented semantics and is independent of DRY. Browser read-only presentation is not a replacement for network access controls or safe device procedures.
 
-## Features
+Do not test a deployment by toggling equipment, acknowledging alarms or changing inverter modes. Begin with the read-only checks in [troubleshooting](docs/troubleshooting.md). Report vulnerabilities through [SECURITY.md](SECURITY.md).
 
-- **Real-time monitoring** of solar, grid, battery, and consumption
-- **WebSocket-based live updates** with automatic reconnection
-- **MQTT integration** for communication with Victron Cerbo GX
-- **Optional Home Assistant** direct integration for enhanced control
-- **Multiple device support**: batteries, EV charging (dbus-ev via Cerbo MQTT), water management (dbus-pump via Cerbo MQTT)
-- **Appliance monitoring**: washer, dryer, dishwasher status
-- **Dark/light theme** support with local preference storage
-- **Cross-platform** binaries for easy deployment
-- **Chart visualization** with uPlot for power flow history
+## Notifications and event time
+
+![Event lifecycle: preserve original source time, prime old events silently, validate fresh events and deliver through a private bounded queue.](docs/assets/notification-lifecycle.svg)
+
+A replayed warning retains its original source timestamp. An absent or invalid timestamp stays unknown rather than becoming “just now.” Browser age labels refresh without another MQTT message and after foregrounding. Alarm resolution, acknowledgement, silence and local presentation are different operations; do not infer device acknowledgement from a hidden banner.
+
+Web Push uses startup/reconnect priming, persistent deduplication and bounded delivery. Its limits include 64 subscriptions, 1024 pending deliveries, two concurrent sends and at most three attempts. A test API `202` means queued, and a provider `2xx` means accepted by the provider; neither proves OS display. [Web Push details and limitations](docs/web-push.md).
+
+## UI versions and languages
+
+The embedded UI is the official **Vue v2.2.11-beta.1** artifact (package `2.2.11-beta.1`, source `01eae482124cd958dd110e362769ba5817d44b6e`). [Its receipt](internal/html/vue-ui-source.json) records the exact artifact provenance and file hashes. The beta was imported without rebuilding from verified official publication bytes (build run `39405183480`); it is a preview, not a stable or RC acceptance claim. Interface text, dates, times, retained application errors and theme labels support English, Russian, Ukrainian, German, French and Dutch; provider-supplied messages retain their original text. See [language support](docs/development.md#shared-ui-and-translations).
+
+## Help and development
+
+- [Configuration](docs/configuration.md) · [Operation, controls and storage](docs/operations.md)
+- [Troubleshooting](docs/troubleshooting.md) · [Web Push](docs/web-push.md)
+- [Developer guide](docs/development.md) · [Contribution policy](CONTRIBUTING.md) · [Verification checklist](README-CHECKLIST.md)
+- [Repository wiki source](docs/wiki/Home.md) · [Docs index](docs/README.md) · [Legacy npm wrapper notes](README-NPM.md)
+- [RC-only fuzzing](docs/fuzzing.md) · [Changelog](CHANGELOG.md) · [License](LICENSE)
+
 
 <!-- ci-release-process:start -->
 ## Release process
@@ -148,389 +111,6 @@ The dashboard is read-only.
 See the [release strategy](RELEASING.md) for validation, nightly, beta, RC and stable promotion rules, and the [operator runbook](docs/release-workflow.md) for local commands.
 <!-- ci-release-process:end -->
 
----
+## Browser compatibility
 
-## Completed Features
-
-- ✅ **Release packaging**: Candidate artifacts and checksums; see the [release strategy](RELEASING.md).
-- ✅ **Embed Next-Gen Vue UI**: Updated `internal/html/template.go` to use Go `//go:embed` on `internal/html/vue-ui`, serving Vue SPA when available with fallback to Go dashboard
-- ✅ **Prometheus Metrics Endpoint**: Implemented `GET /metrics` exposing Prometheus gauges for `victron_solar_watts`, `victron_battery_soc`, `victron_grid_watts`, and `websocket_active_clients`
-- ✅ **Resilient MQTT Command Buffer**: Implemented thread-safe ring buffer with exponential backoff queue for MQTT commands during temporary broker disconnections (commit 8b2e777)
-- ✅ **OpenTelemetry & Structured Logging**: Migrated logging to Go standard library `log/slog` with JSON output and trace correlation IDs
-
----
-
-## Quick Start
-
-### Prerequisites
-
-- Victron Cerbo GX with MQTT enabled (or standalone MQTT broker)
-- Home Assistant (optional, for enhanced features)
-- Go 1.26.6+ (for building from source)
-
-### Installation
-
-#### Using Pre-built Binaries
-
-Starting with v1.9.4, stable binaries include the Vue interface and their release version. No separate
-UI download or adjacent `VERSION` file is needed. Run the downloaded binary with
-`--version` to check its version before starting it.
-
-These releases include `checksums.txt`. Download it alongside your binary
-and compare the binary's SHA-256 with the matching filename in that file before
-installation.
-
-Download the appropriate binary for your platform from the Releases page:
-
-- **macOS Silicon** (M1/M2/M3): `inverter-dashboard-macos-silicon`
-- **macOS Intel** (x86_64): `inverter-dashboard-macos-intel`
-- **Linux ARM64** (aarch64): `inverter-dashboard-linux-arm64`
-- **Raspberry Pi 3** (ARMv7): `inverter-dashboard-raspberry-pi3`
-- **Linux AMD64** (x86_64): `inverter-dashboard-linux-amd64`
-
-```bash
-# Download (example for Raspberry Pi)
-wget https://github.com/victron-venus/inverter-dashboard-go/releases/latest/download/inverter-dashboard-raspberry-pi3
-
-# Make executable
-chmod +x inverter-dashboard-raspberry-pi3
-
-# Run
-./inverter-dashboard-raspberry-pi3
-
-# Access the dashboard
-open http://localhost:8080
-```
-
-#### Building from Source
-
-```bash
-git clone https://github.com/victron-venus/inverter-dashboard-go.git
-cd inverter-dashboard-go
-
-# Copy and configure
-cp config/config.yaml.sample config/config.yaml
-# Edit config/config.yaml with your settings
-
-# Build
-go build -o inverter-dashboard .
-
-# Run
-./inverter-dashboard
-```
-
-### Docker Deployment
-
-```bash
-# Build image
-docker build -t inverter-dashboard .
-
-# Run container
-docker run -d \
-  -p 8080:8080 \
-  -v $(pwd)/config:/app/config \
-  --name inverter-dashboard \
-  inverter-dashboard
-```
-
-Docker Compose (see `docker-compose.yml` in the repo; CI pushes `alvit/inverter-dashboard-go` to Docker Hub on `main` and version tags):
-
-```yaml
-version: '3.8'
-services:
-  inverter-dashboard:
-    image: alvit/inverter-dashboard-go:latest
-    container_name: inverter-dashboard
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./config:/app/config
-    environment:
-      - MQTT_HOST=192.168.160.150
-    restart: unless-stopped
-```
-
-## Configuration
-
-Copy the sample configuration and edit with your settings:
-
-```bash
-cp config/config.yaml.sample config/config.yaml
-```
-
-### MQTT Configuration
-
-```yaml
-mqtt:
-  host: "192.168.160.150"  # Your MQTT broker IP
-  port: 1883               # MQTT port (usually 1883)
-```
-
-### Web Server Configuration
-
-```yaml
-web:
-  port: 8080               # Web dashboard port
-  host: "0.0.0.0"          # Bind address
-```
-
-### Home Assistant Integration (Optional)
-
-Live MQTT monitoring and WebSocket updates work without Home Assistant. Leave
-Home Assistant unconfigured for an MQTT-only setup; no placeholder HA server or
-credentials are required.
-
-Enable direct Home Assistant integration for enhanced control:
-
-```yaml
-homeassistant:
-  url: "http://10.0.0.58:8123"  # Your HA URL
-  token: "YOUR_LONG_LIVED_TOKEN"     # From HA Profile > Long-Lived Tokens
-  direct_controls: true               # Use HA instead of MQTT
-  poll_interval_seconds: 12           # How often to poll HA
-
-  # Boolean entities (on/off switches)
-  boolean_entities:
-    only_charging: "input_boolean.only_charging"
-    # ... more entities
-
-  # Switch entities for home automation
-  switch_entities:
-    home_recliner: ["switch.recliner_recliner", "Recliner"]
-    # ... more entities
-```
-
-## Environment Variables
-
-You can override configuration using environment variables:
-
-- `MQTT_HOST` - MQTT broker host
-- `MQTT_PORT` - MQTT broker port
-- `WEB_PORT` - Web server port
-- `HA_URL` - Home Assistant URL
-- `HA_TOKEN` - Home Assistant token
-
-### Example
-
-```bash
-export MQTT_HOST=192.168.1.100
-export WEB_PORT=9090
-./inverter-dashboard
-```
-
-## HTTP API Endpoints
-
-### `GET /` - Dashboard UI
-
-Serves the main dashboard page.
-
-### `GET /api/state` - Health Check
-
-Returns minimal state for monitoring/health checks:
-
-```json
-{
-  "ok": true,
-  "dashboard_version": "v1.0.0",
-  "control_version": "v1.2.3",
-  "has_mqtt_state": true
-}
-```
-
-### `POST /api/check-update` - Check for Updates
-
-Checks GitHub for new versions:
-
-```json
-{
-  "current": "v1.0.0",
-  "latest": "v1.1.0"
-}
-```
-
-### WebSocket Endpoint: `/ws`
-
-Real-time communication with Vue.js frontend.
-
-## MQTT Topics
-
-### Subscribed Topics
-
-- `inverter/state` - Main inverter state updates
-- `inverter/console` - Console logs
-
-### Published Topics (Commands)
-
-- `inverter/cmd/toggle` - Toggle entity state
-- `inverter/cmd/press` - Press button entity
-- `inverter/cmd/setpoint` - Set power setpoint
-- `inverter/cmd/dry_run` - Toggle dry run mode
-- `inverter/cmd/limits` - Set min/max limits
-- `inverter/cmd/ess_mode` - Cycle ESS mode
-- `inverter/cmd/loop_interval` - Set update interval
-
-### Command Payload Format
-
-```json
-{
-  "action": "toggle",
-  "entity": "switch.example"
-}
-```
-
-## Development
-
-### Project Structure
-
-```
-inverter-dashboard-go/
-├── main.go                  # Entry point
-├── internal/
-│   ├── config/              # Configuration loader
-│   ├── mqtt/                # MQTT client
-│   ├── homeassistant/       # HA REST API client
-│   ├── websocket/           # WebSocket handler
-│   ├── html/                # HTML templates
-│   └── version/             # Version management
-├── config/
-│   ├── config.yaml.sample   # Configuration sample
-│   └── config.yaml          # Your configuration (gitignored)
-├── go.mod                   # Go module file
-├── go.sum                   # Go checksums
-└── README.md                # This file
-```
-
-### Building
-
-```bash
-# Install dependencies
-go mod download
-
-# Build
-go build -o inverter-dashboard .
-
-# Run with live reload during development
-air
-```
-
-### Testing
-
-```bash
-# Run tests
-go test ./...
-
-# Run with coverage
-go test -cover ./...
-
-# Run specific package tests
-go test ./internal/mqtt/...
-```
-
-## Architecture
-
-The Go rewrite improves upon the original Python version by:
-
-1. **Performance**: Lower memory usage and faster response times
-2. **Single Binary**: Easy deployment without Python dependencies
-3. **Type Safety**: Go's static typing catches errors at compile time
-4. **Concurrent Safety**: Proper mutex usage and goroutine management
-5. **Better Error Handling**: Structured error handling throughout
-6. **Configuration Management**: YAML-based configuration with validation
-
-### Communication Flow
-
-1. **MQTT Client** subscribes to inverter topics and maintains state
-2. **Web Server** serves dashboard and handles API requests
-3. **WebSocket Handler** broadcasts real-time updates to connected browsers
-4. **Home Assistant Client** (optional) polls HA for additional entity states
-5. **State Merger** combines MQTT and HA states for unified view
-
-## Troubleshooting
-
-### MQTT Connection Issues
-
-Check if MQTT broker is reachable:
-
-```bash
-mosquitto_sub -h 192.168.160.150 -t "inverter/state" -v
-```
-
-### WebSocket Connection Issues
-
-Open browser DevTools console to see WebSocket connection status. Check that:
-
-- Port 8080 is accessible
-- No firewall blocking WebSocket connections
-- Correct protocol (ws:// for http, wss:// for https)
-
-### Home Assistant Connection
-
-Test HA API manually:
-
-```bash
-curl -H "Authorization: Bearer <TOKEN>" \
-     http://10.0.0.58:8123/api/states/input_boolean.only_charging
-```
-
-### Checking Logs
-
-```bash
-# With JSON format (default)
-./inverter-dashboard
-
-# With text format
-./inverter-dashboard -logging.format=text
-
-# Debug logging
-./inverter-dashboard -logging.level=debug
-```
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch: `git checkout -b feature-name`
-3. Commit your changes: `git commit -am 'Add new feature'`
-4. Push to the branch: `git push origin feature-name`
-5. Create a Pull Request
-
-## Documentation
-
-- [System Architecture](./.github/docs/system-architecture.md) - Data flow diagrams, runbook
-
-## Related Projects
-
-This project is part of the Victron Venus OS integration suite:
-
-| Project | Description |
-|---------|-------------|
-| [inverter-control](https://github.com/victron-venus/inverter-control) | Advanced ESS external control system with grid-zero targeting |
-| [inverter-dashboard](https://github.com/victron-venus/inverter-dashboard) | Real-time web dashboard (Python/FastAPI) via MQTT |
-| **inverter-dashboard-go** (this) | High-performance Go rewrite of the web dashboard |
-| [inverter-desktop](https://github.com/victron-venus/inverter-desktop) | Native desktop application (Rust/Tauri) for system monitoring |
-| [dbus-mqtt-battery](https://github.com/victron-venus/dbus-mqtt-battery) | MQTT to D-Bus bridge for JBD BMS battery integration |
-| [dbus-tasmota-pv](https://github.com/victron-venus/dbus-tasmota-pv) | Tasmota smart plug integration as a PV inverter on D-Bus |
-| [esphome-jbd-bms-mqtt](https://github.com/victron-venus/esphome-jbd-bms-mqtt) | ESP32 Bluetooth monitor for JBD BMS batteries |
-| [inverter-monitoring](https://github.com/victron-venus/inverter-monitoring) | TIG (Telegraf, InfluxDB, Grafana) monitoring stack |
-| [terraform-github](https://github.com/4alvit/terraform-github) | Infrastructure as Code for the GitHub organization |
-
-## Author
-
-Created by [@4alvit](https://github.com/4alvit)
-
-## License
-
-MIT License - see [LICENSE](LICENSE).
-
-## Acknowledgments
-
-- Original Python project: [victron-venus/inverter-dashboard](https://github.com/victron-venus/inverter-dashboard)
-- Victron Energy for the Cerbo GX platform
-- Vue.js and Home Assistant communities
-
-## Support
-
-For issues and feature requests, please use the GitHub issue tracker.
-
----
-
-**Note:** This is a community project and is not affiliated with Victron Energy.
+The [browser acceptance suite](docs/browser-compatibility.md) checks the embedded SPA across Linux, Windows and macOS. Release qualification additionally tests the actual packaged backend with isolated devices and binds the wider browser matrix to the frontend bytes served by that package. The [native browser and notification runbook](docs/native-browser-acceptance.md) separates Safari/device/PWA observations from browser-engine emulation; an accepted push request alone does not prove a displayed system notification.

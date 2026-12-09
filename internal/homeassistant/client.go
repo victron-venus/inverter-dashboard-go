@@ -5,16 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/victron-venus/inverter-dashboard-go/internal/config"
-	"time"
+	"github.com/victron-venus/inverter-dashboard-go/internal/httpendpoint"
+	"github.com/victron-venus/inverter-dashboard-go/internal/tlsclient"
 )
 
 // EntityState represents a single entity's state from HA
@@ -23,6 +27,9 @@ import (
 func convertConfigSwitchEntities(entities []config.EntityConfig) []Button {
 	result := make([]Button, 0, len(entities))
 	for _, entity := range entities {
+		if (entity.Enabled != nil && !*entity.Enabled) || entity.Entity == "" || !haOwnsField(entity.Key, entity.Entity) {
+			continue
+		}
 		btn := Button{
 			ID:       strings.ReplaceAll(entity.Key, "_", "-"),
 			Label:    entity.Label,
@@ -36,7 +43,7 @@ func convertConfigSwitchEntities(entities []config.EntityConfig) []Button {
 		result = append(result, btn)
 	}
 	// Sort by order to maintain consistent ordering
-	sort.Slice(result, func(i, j int) bool {
+	sort.SliceStable(result, func(i, j int) bool {
 		return result[i].Order < result[j].Order
 	})
 	return result
@@ -105,9 +112,12 @@ type Client struct {
 	filteredEntities  *FilteredEntityConfig
 
 	// Runtime state
-	overlay    Overlay
-	overlayMu  sync.RWMutex
-	configured bool
+	overlay        Overlay
+	overlayMu      sync.RWMutex
+	configured     bool
+	observedAt     time.Time
+	entityObserved map[string]time.Time
+	numberRanges   map[string][2]float64
 
 	httpClient *http.Client
 }
@@ -152,7 +162,13 @@ func NewClient(cfg *config.HomeAssistantConfig) *Client {
 	}
 	// Initialize HTTP client with timeout
 	client.httpClient = &http.Client{
-		Timeout: 20 * time.Second,
+		Timeout:   20 * time.Second,
+		Transport: tlsclient.NewTransport(),
+		// A configured HA endpoint must not redirect authenticated requests to
+		// another destination or replay service commands at a different path.
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	// Validate and set configured flag
@@ -170,20 +186,63 @@ func (c *Client) validateConfig() bool {
 		return false
 	}
 
-	_, err := url.Parse(c.httpURL)
-	return err == nil
+	endpoint, err := normalizeHomeAssistantURL(c.httpURL)
+	if err != nil {
+		return false
+	}
+	c.httpURL = endpoint
+	return true
 }
 
-// OverrideCredentials applies settings-file HA URL/token on top of config.yaml
-// (startup only; wins over the yaml values).
-func (c *Client) OverrideCredentials(url, token string) {
-	if url != "" {
-		c.httpURL = url
+// normalizeHomeAssistantURL accepts operator-configured HTTP(S) endpoints,
+// including LAN and loopback hosts. Credentials and URL routing ambiguity are
+// rejected before the bearer token is attached to a request.
+func normalizeHomeAssistantURL(raw string) (string, error) {
+	endpoint, err := httpendpoint.Normalize(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid Home Assistant URL: %w", err)
+	}
+	return endpoint, nil
+}
+
+// OverrideCredentials applies a settings-file token at startup. Settings may
+// identify the configured HA endpoint, but cannot choose a new request target:
+// the destination is trusted only when supplied through config.yaml.
+func (c *Client) OverrideCredentials(rawURL, token string) error {
+	if rawURL != "" {
+		endpoint, err := normalizeHomeAssistantURL(rawURL)
+		trustedEndpoint, trustedErr := normalizeHomeAssistantURL(c.httpURL)
+		if err != nil || trustedErr != nil || endpoint != trustedEndpoint {
+			return fmt.Errorf("settings Home Assistant URL must match config.yaml")
+		}
 	}
 	if token != "" {
 		c.token = token
 	}
 	c.configured = c.validateConfig()
+	return nil
+}
+
+// newAPIRequest builds paths underneath the operator-configured HA endpoint.
+// Dynamic entity/service names are escaped as path segments, never as a URL.
+func (c *Client) newAPIRequest(ctx context.Context, method string, body io.Reader, segments ...string) (*http.Request, error) {
+	if !c.configured {
+		return nil, fmt.Errorf("HA not configured")
+	}
+	endpoint := c.httpURL + "/api"
+	for _, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." || strings.ContainsAny(segment, "/\\") {
+			return nil, fmt.Errorf("invalid Home Assistant API path segment")
+		}
+		endpoint += "/" + url.PathEscape(segment)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
 }
 
 func (c *Client) IsDirectMode() bool {
@@ -192,14 +251,14 @@ func (c *Client) IsDirectMode() bool {
 
 func (c *Client) GetUIConfig() map[string]interface{} {
 	if !c.configured || len(c.switchEntities) == 0 {
-		return map[string]interface{}{}
+		return map[string]interface{}{"home_buttons": []Button{}}
 	}
 
 	buttons := make([]Button, len(c.switchEntities))
 	copy(buttons, c.switchEntities)
 
 	// Sort buttons by order to prevent shuffle
-	sort.Slice(buttons, func(i, j int) bool {
+	sort.SliceStable(buttons, func(i, j int) bool {
 		return buttons[i].Order < buttons[j].Order
 	})
 
@@ -256,7 +315,7 @@ func (c *Client) FetchStatesOnce() (Overlay, error) {
 
 	result := Overlay{
 		Booleans:          make(map[string]bool),
-		HADirectConnected: true, // Always true when HA configured
+		HADirectConnected: false,
 		AdditionalFields:  make(map[string]interface{}),
 	}
 
@@ -265,8 +324,25 @@ func (c *Client) FetchStatesOnce() (Overlay, error) {
 	defer cancel()
 
 	// Helper to fetch a single entity state - now uses the new method below
+	observed := map[string]time.Time{}
+	ranges := map[string][2]float64{}
+	hadResponse := false
+	fetchDoc := func(entityID string) (*EntityState, error) {
+		doc, err := c.getEntityDoc(ctx, entityID)
+		if err == nil && doc != nil {
+			hadResponse = true
+			if doc.State != "" && doc.State != "unavailable" && (doc.State != "unknown" || strings.HasPrefix(entityID, "scene.") || strings.HasPrefix(entityID, "button.")) {
+				observed[entityID] = time.Now()
+			}
+		}
+		return doc, err
+	}
 	fetchEntityState := func(entityID string) (string, error) {
-		return c.getEntityState(ctx, entityID)
+		doc, err := fetchDoc(entityID)
+		if err != nil {
+			return "", err
+		}
+		return doc.State, nil
 	}
 
 	// Fetch boolean entities
@@ -278,7 +354,9 @@ func (c *Client) FetchStatesOnce() (Overlay, error) {
 		if err != nil {
 			continue
 		}
-		result.Booleans[key] = isOn(state)
+		if value, ok := homeSwitchState(state).(bool); ok {
+			result.Booleans[key] = value
+		}
 	}
 
 	// Fetch switch entities
@@ -288,9 +366,10 @@ func (c *Client) FetchStatesOnce() (Overlay, error) {
 		}
 		state, err := fetchEntityState(btn.Entity)
 		if err != nil {
+			result.AdditionalFields[btn.StateKey] = nil
 			continue
 		}
-		result.AdditionalFields[btn.StateKey] = isOn(state)
+		result.AdditionalFields[btn.StateKey] = homeSwitchState(state)
 	}
 
 	// Water (level/valve/pump) and EV data come from Cerbo MQTT - not HA.
@@ -304,11 +383,11 @@ func (c *Client) FetchStatesOnce() (Overlay, error) {
 		if err != nil {
 			continue
 		}
-		if val, err := strconv.ParseFloat(state, 64); err == nil {
+		if val, ok := parseFiniteNumber(state); ok {
 			result.AdditionalFields[key] = val
 			log.Printf("[HA DEBUG] Sensor %s: %.2f", key, val)
 		} else {
-			log.Printf("[HA DEBUG] Failed to fetch sensor %s: %v", key, err)
+			log.Printf("[HA DEBUG] Sensor %s has no finite numeric value", key)
 			result.AdditionalFields[key] = nil
 		}
 	}
@@ -331,15 +410,36 @@ func (c *Client) FetchStatesOnce() (Overlay, error) {
 	if !filteredEmpty(c.filteredEntities) {
 		docs := make(map[string]*EntityState, len(filteredAll(c.filteredEntities)))
 		for _, id := range filteredAll(c.filteredEntities) {
-			if doc, err := c.getEntityDoc(ctx, id); err == nil && doc != nil {
+			if doc, err := fetchDoc(id); err == nil && doc != nil && !observed[id].IsZero() {
 				docs[id] = doc
 			}
 		}
 		result.AdditionalFields["ha_filtered"] = BuildFilteredDisplays(docs, c.filteredEntities)
+		for _, id := range c.filteredEntities.Numbers {
+			doc := docs[id]
+			if doc == nil {
+				continue
+			}
+			if minimum, maximum, valid := numberBounds(*doc); valid {
+				ranges[id] = [2]float64{minimum, maximum}
+			}
+		}
 	}
 
-	log.Printf("[HA CLIENT DEBUG] FetchStatesOnce completed, setting HADirectConnected=true")
-	result.HADirectConnected = true
+	log.Printf("[HA CLIENT DEBUG] FetchStatesOnce completed, HADirectConnected=%v", hadResponse)
+	result.HADirectConnected = hadResponse
+	c.overlayMu.Lock()
+	c.entityObserved = observed
+	c.numberRanges = ranges
+	c.observedAt = time.Time{}
+	if hadResponse {
+		c.observedAt = time.Now()
+	} else {
+		// Callers only replace connected observations. Clear stored health here
+		// with freshness, preserving the latest committed maps on a read failure.
+		c.overlay.HADirectConnected = false
+	}
+	c.overlayMu.Unlock()
 	log.Printf("[HA CLIENT DEBUG] Final AdditionalFields: %+v", result.AdditionalFields)
 	return result, nil
 }
@@ -349,12 +449,10 @@ func (c *Client) getEntityDoc(ctx context.Context, entityID string) (*EntityStat
 	if c.httpClient == nil {
 		return nil, fmt.Errorf("http client not initialized")
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/api/states/%s", c.httpURL, url.QueryEscape(entityID)), nil)
+	req, err := c.newAPIRequest(ctx, http.MethodGet, nil, "states", entityID)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.token))
-	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -366,11 +464,18 @@ func (c *Client) getEntityDoc(ctx context.Context, entityID string) (*EntityStat
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	var entity EntityState
+	var entity struct {
+		EntityID   string                 `json:"entity_id"`
+		State      *string                `json:"state"`
+		Attributes map[string]interface{} `json:"attributes"`
+	}
 	if err := json.NewDecoder(resp.Body).Decode(&entity); err != nil {
 		return nil, err
 	}
-	return &entity, nil
+	if entity.State == nil {
+		return nil, fmt.Errorf("HA entity response requires a string state")
+	}
+	return &EntityState{EntityID: entity.EntityID, State: *entity.State, Attributes: entity.Attributes}, nil
 }
 
 // isOn converts a Home Assistant state string to a boolean
@@ -386,6 +491,18 @@ func isOn(state string) bool {
 	}
 }
 
+// Home unknown/unavailable readings must not appear as an observed off state.
+func homeSwitchState(raw string) interface{} {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "on", "true", "yes", "1":
+		return true
+	case "off", "false", "no", "0":
+		return false
+	default:
+		return nil
+	}
+}
+
 // parseApplianceField maps HA state string to dashboard type (bool vs seconds)
 func parseApplianceField(stateKey, entityID, raw string) interface{} {
 	domain := strings.Split(entityID, ".")[0]
@@ -397,8 +514,8 @@ func parseApplianceField(stateKey, entityID, raw string) interface{} {
 
 	// Sensor domains
 	if domain == "sensor" && strings.HasSuffix(stateKey, "_power") {
-		val, err := strconv.ParseFloat(raw, 64)
-		if err != nil {
+		val, ok := parseFiniteNumber(raw)
+		if !ok {
 			return isOn(raw)
 		}
 		return val > 1.0
@@ -413,62 +530,48 @@ func parseApplianceField(stateKey, entityID, raw string) interface{} {
 	return parseStateToSeconds(raw)
 }
 
-// parseStateToSeconds converts HA sensor state to seconds (supports HH:MM:SS or numeric)
-func parseStateToSeconds(raw string) int {
-	if raw == "" || raw == "unavailable" || raw == "unknown" || raw == "None" {
-		return 0
+func parseFiniteNumber(raw string) (float64, bool) {
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
 	}
+	return value, true
+}
 
-	// Try parsing as float first (seconds)
-	val, err := strconv.ParseFloat(raw, 64)
-	if err == nil {
+// parseStateToSeconds converts nonnegative HA durations to seconds, rejecting
+// nonfinite numbers, invalid components and arithmetic overflow.
+func parseStateToSeconds(raw string) int {
+	raw = strings.TrimSpace(raw)
+	const maxInt = int(^uint(0) >> 1)
+	const maxSafeSeconds = 1<<53 - 1 // Largest exact JSON/JavaScript integer.
+	if val, ok := parseFiniteNumber(raw); ok && val >= 0 && val <= maxSafeSeconds && val <= float64(maxInt) {
 		return int(val)
 	}
 
-	// Try parsing as HH:MM:SS
 	parts := strings.Split(raw, ":")
-	if len(parts) == 3 {
-		h, _ := strconv.Atoi(parts[0])
-		m, _ := strconv.Atoi(parts[1])
-		s, _ := strconv.Atoi(parts[2])
-		return h*3600 + m*60 + s
+	if len(parts) != 2 && len(parts) != 3 {
+		return 0
 	}
-	if len(parts) == 2 {
-		m, _ := strconv.Atoi(parts[0])
-		s, _ := strconv.Atoi(parts[1])
-		return m*60 + s
+	total := 0
+	for i, part := range parts {
+		unit, err := strconv.Atoi(part)
+		if err != nil || strings.Trim(part, "0123456789") != "" || unit < 0 || (i > 0 && unit >= 60) || total > (maxInt-unit)/60 {
+			return 0
+		}
+		total = total*60 + unit
 	}
-
-	return 0
+	if int64(total) > maxSafeSeconds {
+		return 0
+	}
+	return total
 }
 
 // getEntityState fetches the current state of a single entity
 func (c *Client) getEntityState(ctx context.Context, entityID string) (string, error) {
-	if c.httpClient == nil {
-		return "", fmt.Errorf("http client not initialized")
-	}
-	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/api/states/%s", c.httpURL, url.QueryEscape(entityID)), nil)
+	entity, err := c.getEntityDoc(ctx, entityID)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.token))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	var entity EntityState
-	if err := json.NewDecoder(resp.Body).Decode(&entity); err != nil {
-		return "", err
-	}
-
 	return entity.State, nil
 }
 
@@ -494,43 +597,11 @@ func (c *Client) ToggleEntity(entityID string) error {
 }
 
 func (c *Client) callServiceDomain(service, entityID string) error {
-	if c.httpClient == nil {
-		return fmt.Errorf("http client not initialized")
+	domain, action, ok := strings.Cut(service, "/")
+	if !ok {
+		return fmt.Errorf("invalid Home Assistant service")
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	body := map[string]interface{}{
-		"entity_id": entityID,
-	}
-
-	bodyBytes, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("failed to marshal request body: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST",
-		fmt.Sprintf("%s/api/services/%s", c.httpURL, service),
-		bytes.NewReader(bodyBytes))
-	if err != nil {
-		return err
-	}
-
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.token))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("service call failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("service call returned HTTP %d", resp.StatusCode)
-	}
-
-	return nil
+	return c.callService(domain, action, entityID)
 }
 
 func (c *Client) TurnEntity(entityID string, turnOn bool) error {
@@ -588,21 +659,25 @@ func (c *Client) callServiceData(domain, service, entityID string, fields map[st
 		return fmt.Errorf("failed to marshal request body: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST",
-		fmt.Sprintf("%s/api/services/%s/%s", c.httpURL, domain, service),
-		bytes.NewReader(bodyBytes))
+	req, err := c.newAPIRequest(ctx, http.MethodPost, bytes.NewReader(bodyBytes), "services", domain, service)
 	if err != nil {
 		return err
 	}
 
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.token))
-	req.Header.Set("Content-Type", "application/json")
-
+	if err := c.validateServiceObservation(domain, service, entityID, fields); err != nil {
+		return err
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("service call failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// A cleanup failure must not make an accepted service command look
+		// failed and encourage the caller to send it again.
+		if err := resp.Body.Close(); err != nil {
+			log.Printf("Failed to close Home Assistant service response: %v", err)
+		}
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("service call returned HTTP %d", resp.StatusCode)
@@ -655,4 +730,41 @@ func (c *Client) GetManagedKeys() []string {
 		}
 	}
 	return keys
+}
+
+// Control freshness uses Go's monotonic component and is never supplied by HA.
+func (c *Client) ControlsAvailable() bool {
+	c.overlayMu.RLock()
+	defer c.overlayMu.RUnlock()
+	age := time.Since(c.observedAt)
+	return c.IsDirectMode() && !c.observedAt.IsZero() && age >= 0 && age <= 30*time.Second
+}
+func (c *Client) ObservedAt() *float64 {
+	c.overlayMu.RLock()
+	defer c.overlayMu.RUnlock()
+	if c.observedAt.IsZero() {
+		return nil
+	}
+	at := float64(c.observedAt.UnixMilli()) / 1000
+	return &at
+}
+
+// Read bounds and freshness from one poll snapshot, never pair older bounds
+// with a newer observation. Release the lock before performing network I/O.
+func (c *Client) validateServiceObservation(domain, service, entity string, fields map[string]interface{}) error {
+	c.overlayMu.RLock()
+	defer c.overlayMu.RUnlock()
+	if service == "set_value" && (domain == "number" || domain == "input_number") {
+		value, valid := actionNumber(fields["value"])
+		bounds, known := c.numberRanges[entity]
+		if !valid || !known || value < bounds[0] || value > bounds[1] {
+			return fmt.Errorf("number value outside current entity range")
+		}
+	}
+	at := c.entityObserved[entity]
+	age := time.Since(at)
+	if !c.IsDirectMode() || at.IsZero() || age < 0 || age > 30*time.Second {
+		return fmt.Errorf("wait for a current Home Assistant observation")
+	}
+	return nil
 }

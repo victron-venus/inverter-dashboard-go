@@ -1,12 +1,11 @@
 package mqtt
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
-	"strconv"
 	"strings"
-	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 
@@ -21,6 +20,12 @@ const maxNotifications = 100
 // MqttNotification shape) and appends them to the shared state so clients
 // receive them on the next broadcast.
 func (c *Client) onNotificationMessage(_ mqtt.Client, msg mqtt.Message) {
+	c.applyNotificationMessage(msg, c.pushGenerationNow(), c.mqttSession.Load())
+}
+func (c *Client) applyNotificationMessage(msg mqtt.Message, generation, session uint64) {
+	if generation != c.pushGenerationNow() {
+		return
+	}
 	var raw struct {
 		ID     string `json:"id"`
 		Level  string `json:"level"`
@@ -33,16 +38,34 @@ func (c *Client) onNotificationMessage(_ mqtt.Client, msg mqtt.Message) {
 		log.Printf("Bad notification payload: %v", err)
 		return
 	}
+	raw.ID, raw.Title = strings.TrimSpace(raw.ID), strings.TrimSpace(raw.Title)
+	if raw.ID == "" && raw.Title == "" {
+		return
+	}
+	if raw.ID == "" {
+		raw.ID = raw.Title
+	}
+	if raw.Title == "" {
+		raw.Title = raw.ID
+	}
 	if raw.Source == "" {
 		raw.Source = "inverter-control"
 	}
-	if raw.Level == "" {
+	raw.Level = strings.ToLower(strings.TrimSpace(raw.Level))
+	if raw.Level != "info" && raw.Level != "warning" && raw.Level != "alarm" {
 		raw.Level = "info"
 	}
 
+	// Decode can overlap a reconnect or source switch. Fence the state mutation,
+	// not only push delivery, just like native platform notification callbacks.
+	c.gatewayMu.RLock()
+	defer c.gatewayMu.RUnlock()
+	if c.gatewayMode || generation != c.pushGenerationNow() || session != c.mqttSession.Load() {
+		return
+	}
 	c.stateMu.Lock()
 	st := c.state
-	st.Notifications = append(st.Notifications, state.Notification{
+	st.Notifications = upsertNotification(st.Notifications, state.Notification{
 		ID:     raw.ID,
 		Level:  raw.Level,
 		Title:  raw.Title,
@@ -50,11 +73,24 @@ func (c *Client) onNotificationMessage(_ mqtt.Client, msg mqtt.Message) {
 		Source: raw.Source,
 		Ts:     raw.Ts,
 	})
-	if len(st.Notifications) > maxNotifications {
-		st.Notifications = st.Notifications[len(st.Notifications)-maxNotifications:]
-	}
 	c.stateMu.Unlock()
+	c.notificationPush(generation, msg.Retained())
 	c.triggerHandler()
+}
+
+// A banner is current state for an event ID, not a log of replayed packets.
+func upsertNotification(notifications []state.Notification, notification state.Notification) []state.Notification {
+	kept := notifications[:0]
+	for _, existing := range notifications {
+		if existing.ID != notification.ID {
+			kept = append(kept, existing)
+		}
+	}
+	kept = append(kept, notification)
+	if len(kept) > maxNotifications {
+		kept = kept[len(kept)-maxNotifications:]
+	}
+	return kept
 }
 
 // onAlarmMessage tracks a Victron alarm topic
@@ -64,28 +100,15 @@ func (c *Client) onAlarmMessage(client mqtt.Client, msg mqtt.Message) {
 	topic := msg.Topic()
 
 	c.platformMu.Lock()
-	platformSeen := c.platformNotifsSeen
-	c.platformMu.Unlock()
-	if platformSeen {
+	defer c.platformMu.Unlock()
+	if c.platformNotifsSeen {
 		// Desktop: once platform Notifications appear, suppress raw Alarms banners.
 		return
 	}
 
-	var payload struct {
-		Value interface{} `json:"value"`
-	}
-	if len(msg.Payload()) > 0 {
-		if err := json.Unmarshal(msg.Payload(), &payload); err != nil {
-			return
-		}
-	}
-	value := 0 // Null or removed alarm paths clear their previous banner.
-	if payload.Value != nil {
-		num, ok := toFloat(payload.Value)
-		if !ok {
-			return
-		}
-		value = int(num)
+	value, valid := decodeAlarmValue(msg.Payload())
+	if !valid {
+		return
 	}
 
 	if _, changed := c.setAlarmValue(topic, value); !changed {
@@ -113,16 +136,13 @@ func (c *Client) onAlarmMessage(client mqtt.Client, msg mqtt.Message) {
 			level = "alarm"
 			stateTxt = "Alarm"
 		}
-		st.Notifications = append(st.Notifications, state.Notification{
+		st.Notifications = upsertNotification(st.Notifications, state.Notification{
 			ID:     id,
 			Level:  level,
 			Title:  prettyServiceName(service),
 			Body:   fmt.Sprintf("%s: %s", prettyAlarmName(name), stateTxt),
 			Source: "victron",
 		})
-		if len(st.Notifications) > maxNotifications {
-			st.Notifications = st.Notifications[len(st.Notifications)-maxNotifications:]
-		}
 	} else {
 		kept := st.Notifications[:0]
 		for _, n := range st.Notifications {
@@ -134,6 +154,30 @@ func (c *Client) onAlarmMessage(client mqtt.Client, msg mqtt.Message) {
 	}
 	c.stateMu.Unlock()
 	c.triggerHandler()
+}
+
+func decodeAlarmValue(raw []byte) (int, bool) {
+	if len(raw) == 0 {
+		return 0, true // A retained-message tombstone clears the alarm.
+	}
+	var payload map[string]json.RawMessage
+	if json.Unmarshal(raw, &payload) != nil {
+		return 0, false
+	}
+	value, present := payload["value"]
+	if !present {
+		return 0, false
+	}
+	if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		return 0, true
+	}
+	var level any
+	decoder := json.NewDecoder(bytes.NewReader(value))
+	decoder.UseNumber()
+	if decoder.Decode(&level) != nil {
+		return 0, false
+	}
+	return state.NativeNotificationLevel(level)
 }
 
 // setAlarmValue records the latest alarm value for a topic and reports
@@ -222,16 +266,17 @@ func capitalize(s string) string {
 
 // platformSlotState mirrors Venus GUIv2 Notifications/<slot> fields.
 type platformSlotState struct {
-	inst         uint32
-	slot         uint32
-	description  string
-	deviceName   string
-	service      string
-	dateTime     int64
-	notifType    int64
-	hasType      bool
-	active       *bool
-	acknowledged bool
+	inst          uint32
+	slot          uint32
+	description   string
+	deviceName    string
+	service       string
+	dateTime      string
+	notifType     int64
+	hasType       bool
+	pushTypeKnown bool
+	active        *bool
+	acknowledged  bool
 }
 
 func (ps *platformSlotState) bannerID() string {
@@ -246,9 +291,7 @@ func (ps *platformSlotState) toNotification() (state.Notification, bool) {
 	if desc == "" {
 		return state.Notification{}, false
 	}
-	if ps.active != nil && !*ps.active {
-		return state.Notification{}, false
-	}
+	// Like Desktop/GUIv2, an inactive condition can still need acknowledgement.
 	level := "alarm"
 	if ps.hasType {
 		switch ps.notifType {
@@ -262,117 +305,166 @@ func (ps *platformSlotState) toNotification() (state.Notification, bool) {
 	if body == "" {
 		body = ps.service
 	}
-	ts := ""
-	if ps.dateTime > 0 {
-		ts = time.Unix(ps.dateTime, 0).UTC().Format(time.RFC3339)
-	}
 	return state.Notification{
-		ID:     ps.bannerID(),
-		Level:  level,
-		Title:  desc,
-		Body:   body,
-		Source: "victron",
-		Ts:     ts,
+		ID:             ps.bannerID(),
+		Level:          level,
+		Title:          desc,
+		Body:           body,
+		Source:         "victron",
+		Ts:             ps.dateTime,
+		PushIncomplete: !ps.pushTypeKnown,
 	}, true
 }
 
 // onPlatformNotificationMessage handles
 // N/<portal>/platform/<inst>/Notifications/<slot>/<Field>.
 func (c *Client) onPlatformNotificationMessage(_ mqtt.Client, msg mqtt.Message) {
+	c.applyPlatformNotification(msg, c.pushGenerationNow(), c.mqttSession.Load())
+}
+
+type platformNotificationUpdate struct {
+	inst, slot uint32
+	field      string
+	value      interface{}
+}
+
+func decodePlatformNotification(msg mqtt.Message) (platformNotificationUpdate, bool) {
 	parts := strings.Split(msg.Topic(), "/")
 	// N / portal / platform / inst / Notifications / slot / Field
-	if len(parts) < 7 || parts[2] != "platform" || parts[4] != "Notifications" {
-		return
+	if len(parts) != 7 || parts[0] != "N" || !validPortal(parts[1]) || parts[2] != "platform" || parts[4] != "Notifications" {
+		return platformNotificationUpdate{}, false
 	}
-	inst64, err1 := strconv.ParseUint(parts[3], 10, 32)
-	slot64, err2 := strconv.ParseUint(parts[5], 10, 32)
-	if err1 != nil || err2 != nil {
-		return
+	inst, slot, field, valid := state.ParsePlatformNotificationKey(strings.Join(parts[3:], "/"))
+	if !valid {
+		return platformNotificationUpdate{}, false
 	}
-	field := parts[6]
-	var payload struct {
-		Value interface{} `json:"value"`
-	}
-	if len(msg.Payload()) > 0 {
-		if err := json.Unmarshal(msg.Payload(), &payload); err != nil {
-			return
+	raw := msg.Payload()
+	var value interface{}
+	if len(raw) > 0 {
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(raw, &payload) != nil {
+			return platformNotificationUpdate{}, false
+		}
+		fieldValue, present := payload["value"]
+		if !present {
+			return platformNotificationUpdate{}, false
+		}
+		// Validate native dates, enums and flags before float64 can round a
+		// malformed fraction into a valid timestamp, severity or acknowledgment.
+		decoder := json.NewDecoder(bytes.NewReader(fieldValue))
+		decoder.UseNumber()
+		if decoder.Decode(&value) != nil {
+			return platformNotificationUpdate{}, false
 		}
 	}
 
-	key := fmt.Sprintf("%d-%d", inst64, slot64)
-	c.platformMu.Lock()
+	if !state.ValidPlatformNotificationValue(field, value) {
+		return platformNotificationUpdate{}, false
+	}
+	return platformNotificationUpdate{inst: inst, slot: slot, field: field, value: value}, true
+}
+
+func (ps *platformSlotState) clearField(field string) {
+	switch field {
+	case "Description":
+		ps.description = ""
+	case "DeviceName":
+		ps.deviceName = ""
+	case "Service":
+		ps.service = ""
+	case "DateTime":
+		ps.dateTime = ""
+	case "Type":
+		ps.hasType = false
+		ps.pushTypeKnown = false
+	case "Acknowledged":
+		ps.acknowledged = false
+	case "Active":
+		ps.active = nil
+	}
+}
+
+func (ps *platformSlotState) setType(value interface{}) {
+	ps.pushTypeKnown = false
+	if level, ok := state.NativeNotificationLevel(value); ok {
+		_, text := value.(string)
+		ps.pushTypeKnown = !text
+		ps.notifType = int64(level)
+		ps.hasType = true
+	}
+}
+
+func (ps *platformSlotState) updateField(field string, value interface{}) {
+	if value == nil {
+		ps.clearField(field)
+		return
+	}
+	switch field {
+	case "Description":
+		if str, ok := value.(string); ok {
+			ps.description = strings.TrimSpace(str)
+		}
+	case "DeviceName":
+		if str, ok := value.(string); ok {
+			ps.deviceName = strings.TrimSpace(str)
+		}
+	case "Service":
+		if str, ok := value.(string); ok {
+			ps.service = strings.TrimSpace(str)
+		}
+	case "DateTime":
+		ps.dateTime = state.NotificationTime(value)
+	case "Type":
+		ps.setType(value)
+	case "Acknowledged":
+		if b, ok := state.NativeNotificationBool(value); ok {
+			ps.acknowledged = b
+		}
+	case "Active":
+		if b, ok := state.NativeNotificationBool(value); ok {
+			ps.active = &b
+		}
+	}
+}
+
+// updatePlatformSlots requires platformMu through the subsequent state commit.
+func (c *Client) updatePlatformSlots(update platformNotificationUpdate) []*platformSlotState {
+	key := fmt.Sprintf("%d-%d", update.inst, update.slot)
 	c.platformNotifsSeen = true
 	if c.platformSlots == nil {
 		c.platformSlots = make(map[string]*platformSlotState)
 	}
 	ps, ok := c.platformSlots[key]
 	if !ok {
-		ps = &platformSlotState{inst: uint32(inst64), slot: uint32(slot64)}
+		ps = &platformSlotState{inst: update.inst, slot: update.slot}
 		c.platformSlots[key] = ps
 	}
-	if len(msg.Payload()) == 0 {
-		delete(c.platformSlots, key)
-	} else if payload.Value == nil {
-		switch field {
-		case "Description":
-			ps.description = ""
-		case "DeviceName":
-			ps.deviceName = ""
-		case "Service":
-			ps.service = ""
-		case "DateTime":
-			ps.dateTime = 0
-		case "Type":
-			ps.hasType = false
-		case "Acknowledged":
-			ps.acknowledged = false
-		case "Active":
-			ps.active = nil
-		}
-	}
-	switch field {
-	case "Description":
-		if str, ok := payload.Value.(string); ok {
-			ps.description = strings.TrimSpace(str)
-		}
-	case "DeviceName":
-		if str, ok := payload.Value.(string); ok {
-			ps.deviceName = strings.TrimSpace(str)
-		}
-	case "Service":
-		if str, ok := payload.Value.(string); ok {
-			ps.service = strings.TrimSpace(str)
-		}
-	case "DateTime":
-		if n, ok := toFloat(payload.Value); ok {
-			ps.dateTime = int64(n)
-		}
-	case "Type":
-		if n, ok := toFloat(payload.Value); ok {
-			ps.notifType = int64(n)
-			ps.hasType = true
-		}
-	case "Acknowledged":
-		if n, ok := toFloat(payload.Value); ok {
-			ps.acknowledged = n != 0
-		} else if b, ok := payload.Value.(bool); ok {
-			ps.acknowledged = b
-		}
-	case "Active":
-		if n, ok := toFloat(payload.Value); ok {
-			v := n != 0
-			ps.active = &v
-		} else if b, ok := payload.Value.(bool); ok {
-			ps.active = &b
-		}
-	}
+	// Empty retained payloads delete this leaf, never unrelated slot metadata.
+	ps.updateField(update.field, update.value)
 	snapshot := make([]*platformSlotState, 0, len(c.platformSlots))
 	for _, v := range c.platformSlots {
 		cp := *v
 		snapshot = append(snapshot, &cp)
 	}
-	c.platformMu.Unlock()
+	return snapshot
+}
 
+func (c *Client) applyPlatformNotification(msg mqtt.Message, generation, session uint64) {
+	if generation != c.pushGenerationNow() {
+		return
+	}
+	update, ok := decodePlatformNotification(msg)
+	if !ok {
+		return
+	}
+	c.gatewayMu.RLock()
+	defer c.gatewayMu.RUnlock()
+	if c.gatewayMode || generation != c.pushGenerationNow() || session != c.mqttSession.Load() {
+		return
+	}
+	c.platformMu.Lock()
+	defer c.platformMu.Unlock()
+	snapshot := c.updatePlatformSlots(update)
 	// Rebuild banners: keep inverter-control pushes; replace all victron-* with platform slots.
 	c.stateMu.Lock()
 	st := c.state
@@ -392,5 +484,30 @@ func (c *Client) onPlatformNotificationMessage(_ mqtt.Client, msg mqtt.Message) 
 	}
 	st.Notifications = kept
 	c.stateMu.Unlock()
+	c.notificationPush(generation, msg.Retained())
 	c.triggerHandler()
+}
+
+// resetNativeNotifications runs while gatewayMu excludes source callbacks.
+// A recovery probe resets its own caches without clearing the active IGW view.
+func (c *Client) resetNativeNotifications(clearBanners bool) {
+	c.platformMu.Lock()
+	defer c.platformMu.Unlock()
+	c.platformSlots = nil
+	c.platformNotifsSeen = false
+	c.alarmsMu.Lock()
+	c.alarmValues = nil
+	c.alarmsMu.Unlock()
+	if !clearBanners {
+		return
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	kept := c.state.Notifications[:0]
+	for _, notification := range c.state.Notifications {
+		if notification.Source != "victron" && !strings.HasPrefix(notification.ID, "victron-") {
+			kept = append(kept, notification)
+		}
+	}
+	c.state.Notifications = kept
 }

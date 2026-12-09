@@ -1,5 +1,5 @@
 # Multi-stage build for Go binary - matches Python functionality
-FROM --platform=$BUILDPLATFORM golang:1.27.1-alpine@sha256:cf6fca6641884b8433441b2b0652976f975e1d0fdd26d177eaaf8596087f3125 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 
 # Install build dependencies
 RUN apk add --no-cache git make
@@ -20,7 +20,7 @@ RUN package_version="$(tr -d '\r\n' < VERSION)" \
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s -X main.Version=${package_version}" -o inverter-dashboard .
 
 # Runtime stage - match Python slim image
-FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # Install ca-certificates for HTTPS calls
 RUN apt-get update && apt-get install -y \
