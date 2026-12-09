@@ -13,84 +13,62 @@ import (
 
 // MapOptions selects Cerbo instances for water/EV (same defaults as MQTT path).
 type MapOptions struct {
-	TankInstance      int
-	PumpInstance      int
-	ValveInstance     int
-	EVInstance        int
-	EVChargerInstance int
+	TankInstance             int
+	PumpInstance             int
+	ValveInstance            int
+	EVInstance               int
+	EVChargerInstance        int
+	EVInstancesConfigured    bool
+	WaterInstancesConfigured bool
 }
 
 func (o MapOptions) withDefaults() MapOptions {
-	if o.TankInstance == 0 {
-		o.TankInstance = 21
+	if !o.WaterInstancesConfigured {
+		if o.TankInstance == 0 {
+			o.TankInstance = 21
+		}
+		if o.PumpInstance == 0 {
+			o.PumpInstance = 1
+		}
+		if o.ValveInstance == 0 {
+			o.ValveInstance = 2
+		}
 	}
-	if o.PumpInstance == 0 {
-		o.PumpInstance = 1
-	}
-	if o.ValveInstance == 0 {
-		o.ValveInstance = 2
-	}
-	if o.EVInstance == 0 {
-		o.EVInstance = 22
-	}
-	if o.EVChargerInstance == 0 {
-		o.EVChargerInstance = 40
+	if !o.EVInstancesConfigured {
+		if o.EVInstance == 0 {
+			o.EVInstance = -1
+		}
+		if o.EVChargerInstance == 0 {
+			o.EVChargerInstance = -1
+		}
 	}
 	return o
 }
 
-func num(v any) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return n, true
-	case float32:
-		return float64(n), true
-	case int:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case string:
-		f, err := strconv.ParseFloat(n, 64)
-		return f, err == nil
-	case bool:
-		if n {
-			return 1, true
-		}
-		return 0, true
-	default:
-		return 0, false
-	}
-}
-
 // platformSlot holds one Venus GUIv2 Notifications/<slot> field set.
 type platformSlot struct {
-	inst         int
-	slot         int
-	description  string
-	deviceName   string
-	service      string
-	dateTime     int64
-	notifType    int64
-	hasType      bool
-	acknowledged bool
-	active       *bool
+	inst          uint32
+	slot          uint32
+	description   string
+	deviceName    string
+	service       string
+	dateTime      string
+	notifType     int64
+	hasType       bool
+	pushTypeKnown bool
+	acknowledged  bool
+	active        *bool
 }
 
 func parsePlatformSlots(m leafMap) (slots []platformSlot, seen bool) {
 	byKey := map[string]*platformSlot{}
 	for k, raw := range m {
 		// k: "<inst>/Notifications/<slot>/<Field>"
-		parts := strings.Split(k, "/")
-		if len(parts) < 4 || parts[1] != "Notifications" {
+		inst, slot, field, valid := state.ParsePlatformNotificationKey(k)
+		if !valid || !state.ValidPlatformNotificationValue(field, raw) {
 			continue
 		}
 		seen = true
-		inst, err1 := strconv.Atoi(parts[0])
-		slot, err2 := strconv.Atoi(parts[2])
-		if err1 != nil || err2 != nil {
-			continue
-		}
-		field := parts[3]
 		key := fmt.Sprintf("%d-%d", inst, slot)
 		ps, ok := byKey[key]
 		if !ok {
@@ -111,25 +89,20 @@ func parsePlatformSlots(m leafMap) (slots []platformSlot, seen bool) {
 				ps.service = strings.TrimSpace(str)
 			}
 		case "DateTime":
-			if n, ok := num(raw); ok {
-				ps.dateTime = int64(n)
-			}
+			ps.dateTime = state.NotificationTime(raw)
 		case "Type":
-			if n, ok := num(raw); ok {
-				ps.notifType = int64(n)
+			if level, ok := state.NativeNotificationLevel(raw); ok {
+				_, text := raw.(string)
+				ps.pushTypeKnown = !text
+				ps.notifType = int64(level)
 				ps.hasType = true
 			}
 		case "Acknowledged":
-			if n, ok := num(raw); ok {
-				ps.acknowledged = n != 0
-			} else if b, ok := raw.(bool); ok {
+			if b, ok := state.NativeNotificationBool(raw); ok {
 				ps.acknowledged = b
 			}
 		case "Active":
-			if n, ok := num(raw); ok {
-				v := n != 0
-				ps.active = &v
-			} else if b, ok := raw.(bool); ok {
+			if b, ok := state.NativeNotificationBool(raw); ok {
 				ps.active = &b
 			}
 		}
@@ -154,10 +127,8 @@ func (ps platformSlot) toNotification() (state.Notification, bool) {
 	if desc == "" {
 		return state.Notification{}, false
 	}
-	// Prefer Active=true when known; if Active absent still show (desktop parity).
-	if ps.active != nil && !*ps.active {
-		return state.Notification{}, false
-	}
+	// GUIv2 keeps inactive but unacknowledged warnings. Active describes the
+	// physical condition; only acknowledgement removes its pending banner.
 	level := "alarm"
 	if ps.hasType {
 		switch ps.notifType {
@@ -173,17 +144,14 @@ func (ps platformSlot) toNotification() (state.Notification, bool) {
 	if body == "" {
 		body = ps.service
 	}
-	ts := ""
-	if ps.dateTime > 0 {
-		ts = time.Unix(ps.dateTime, 0).UTC().Format(time.RFC3339)
-	}
 	return state.Notification{
-		ID:     fmt.Sprintf("victron-platform-%d-%d", ps.inst, ps.slot),
-		Level:  level,
-		Title:  desc,
-		Body:   body,
-		Source: "victron",
-		Ts:     ts,
+		ID:             fmt.Sprintf("victron-platform-%d-%d", ps.inst, ps.slot),
+		Level:          level,
+		Title:          desc,
+		Body:           body,
+		Source:         "victron",
+		Ts:             ps.dateTime,
+		PushIncomplete: !ps.pushTypeKnown,
 	}, true
 }
 
@@ -232,19 +200,29 @@ func prettyServiceName(service string) string {
 	return strings.ToUpper(service[:1]) + service[1:]
 }
 
+// nativeAlarmPath preserves nested DBus paths such as Alarms/L1/Overload.
+// Mapping and exact-number decoding must accept the same alarm leaves.
+func nativeAlarmPath(key string) (instance, name string, valid bool) {
+	parts := strings.Split(key, "/")
+	if len(parts) < 3 || parts[1] != "Alarms" {
+		return "", "", false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return "", "", false
+		}
+	}
+	return parts[0], parts[len(parts)-1], true
+}
+
 func mapAlarmLeaves(service string, m leafMap, out *[]state.Notification) {
 	for k, raw := range m {
-		// "<inst>/Alarms/<Name>"
-		parts := strings.Split(k, "/")
-		if len(parts) < 3 || parts[1] != "Alarms" {
+		inst, name, valid := nativeAlarmPath(k)
+		if !valid {
 			continue
 		}
-		n, ok := num(raw)
-		if !ok {
-			continue
-		}
-		v := int(n)
-		if v != 1 && v != 2 {
+		v, ok := state.NativeNotificationLevel(raw)
+		if !ok || (v != 1 && v != 2) {
 			continue
 		}
 		level := "warning"
@@ -253,12 +231,7 @@ func mapAlarmLeaves(service string, m leafMap, out *[]state.Notification) {
 			level = "alarm"
 			stateTxt = "Alarm"
 		}
-		inst := parts[0]
-		name := parts[2]
-		svc := service
-		if inst != "" {
-			svc = service + "_" + inst
-		}
+		svc := service + "_" + inst
 		*out = append(*out, state.Notification{
 			ID:     "victron-" + service + "/" + k,
 			Level:  level,
@@ -305,7 +278,31 @@ func SnapshotToState(snap *Snapshot, opt MapOptions) *state.State {
 		EVChargerInstance: opt.EVChargerInstance,
 	})
 
+	st.PushSamples = mqtt.NativePushSamples(map[string]map[string]interface{}{
+		"system": leaves.System, "battery": leaves.Battery, "pump": leaves.Pump, "evcharger": leaves.EVCharger,
+	}, mqtt.CerboOptions{PumpInstance: opt.PumpInstance, ValveInstance: opt.ValveInstance, EVChargerInstance: opt.EVChargerInstance}, "")
+	st.GatewayCapabilities = snap.Capabilities
 	st.Notifications = mapNotifications(leaves)
+	if snap.InverterPresent || snap.Inverter != nil {
+		mqtt.ApplyControllerSnapshot(st, snap.Inverter)
+		at := float64(time.Now().UnixMilli()) / 1000
+		if snap.Capabilities["setpoint_override"] {
+			st.SetpointOverride = state.ParseOverrideStatus(snap.Inverter["setpoint_override"])
+			if st.SetpointOverride != nil {
+				st.SetpointOverrideObservedAt = &at
+			}
+		}
+		if snap.Capabilities["electricity_tariff"] {
+			st.ElectricityTariffObservedAt = &at
+		}
+		if st.GridBackup != nil {
+			st.GridBackupObservedAt = st.GridBackup.MeasurementTime
+		}
+		if _, ok := snap.Inverter["ess_mode"].(map[string]interface{}); ok {
+			at := float64(time.Now().UnixMilli()) / 1000
+			st.ESSModeObservedAt = &at
+		}
+	}
 
 	return st
 }

@@ -4,13 +4,15 @@ import "encoding/json"
 
 // DailyStats represents daily statistics with money calculations
 type DailyStats struct {
-	SolarKWh   float64 `json:"solar_kwh"`
-	SolarMoney float64 `json:"solar_money"`
-	GridKWh    float64 `json:"grid_kwh"`
-	GridMoney  float64 `json:"grid_money"`
-	BattInKWh  float64 `json:"batt_in_kwh"`
-	BattOutKWh float64 `json:"batt_out_kwh"`
-	BattNetKWh float64 `json:"batt_net_kwh"`
+	// Native daily coverage/provenance is opaque here; clients validate the envelope.
+	GridEnergy json.RawMessage `json:"grid_energy"`
+	SolarKWh   float64         `json:"solar_kwh"`
+	SolarMoney float64         `json:"solar_money"`
+	GridKWh    float64         `json:"grid_kwh"`
+	GridMoney  float64         `json:"grid_money"`
+	BattInKWh  float64         `json:"batt_in_kwh"`
+	BattOutKWh float64         `json:"batt_out_kwh"`
+	BattNetKWh float64         `json:"batt_net_kwh"`
 	// Extra fields from reference
 	ProducedYesterday   float64   `json:"produced_yesterday"`
 	PVInverterDaily     []float64 `json:"pv_inverter_daily"`
@@ -55,10 +57,15 @@ type Battery struct {
 
 // ESSMode represents ESS mode with parsed fields
 type ESSMode struct {
-	BatteryLifeState int    `json:"battery_life_state"`
-	Hub4Mode         int    `json:"hub4_mode"`
-	IsExternal       bool   `json:"is_external"`
-	ModeName         string `json:"mode_name"`
+	Selected           string `json:"selected,omitempty"`
+	SelectionSupported bool   `json:"selection_supported"`
+	RequestID          string `json:"request_id,omitempty"`
+	Error              string `json:"error,omitempty"`
+	VebusMode          *int   `json:"vebus_mode,omitempty"`
+	BatteryLifeState   int    `json:"battery_life_state"`
+	Hub4Mode           int    `json:"hub4_mode"`
+	IsExternal         bool   `json:"is_external"`
+	ModeName           string `json:"mode_name"`
 }
 
 // SolarForecast is computed upstream by inverter-control and passed through
@@ -74,12 +81,14 @@ type SolarForecast struct {
 // inverter-control on inverter/notifications or synthesized from Victron
 // alarm transitions (N/<portal>/<service>/Alarms/<Name>, value 0/1/2).
 type Notification struct {
-	ID     string `json:"id"`
-	Level  string `json:"level"`
-	Title  string `json:"title"`
-	Body   string `json:"body"`
-	Source string `json:"source"`
-	Ts     string `json:"ts,omitempty"`
+	// PushIncomplete is source-owned metadata, never part of the public schema.
+	PushIncomplete bool   `json:"-"`
+	ID             string `json:"id"`
+	Level          string `json:"level"`
+	Title          string `json:"title"`
+	Body           string `json:"body"`
+	Source         string `json:"source"`
+	Ts             string `json:"ts,omitempty"` // Source event time; omitted when unknown, never receipt time.
 }
 
 // CameraEvent is the latest camera event from the optional Frigate topic
@@ -101,8 +110,48 @@ type Charger struct {
 	Power              float64         `json:"power"`
 }
 
-// State represents complete dashboard state
+// CerboDevice identifies an available vehicle or charging station discovered on Cerbo.
+type CerboDevice struct {
+	Kind     string   `json:"kind"`
+	Instance int      `json:"instance"`
+	Name     string   `json:"name"`
+	SOC      *float64 `json:"soc,omitempty"`
+	Power    *float64 `json:"power,omitempty"`
+}
+
+// PushSample is an internal fresh source observation, not display telemetry.
+type PushSample struct {
+	Kind, ID string
+	Value    *float64
+}
+
+type GridBackupStatus struct {
+	Enabled         bool     `json:"enabled"`
+	Available       bool     `json:"available"`
+	Service         *string  `json:"service"`
+	DeviceInstance  *uint32  `json:"device_instance"`
+	Name            *string  `json:"name"`
+	Power           *float64 `json:"power"`
+	MeasurementTime *float64 `json:"measurement_time"`
+	AgeSeconds      *float64 `json:"age_seconds"`
+}
+
 type State struct {
+	SetpointOverride                   *SetpointOverrideStatus `json:"setpoint_override"`
+	SetpointOverrideObservedAt         *float64                `json:"setpoint_override_observed_at"`
+	SetpointOverrideControlsAvailable  bool                    `json:"setpoint_override_controls_available"`
+	ElectricityTariffObservedAt        *float64                `json:"electricity_tariff_observed_at"`
+	ElectricityTariffControlsAvailable bool                    `json:"electricity_tariff_controls_available"`
+	GridL1Available                    *bool                   `json:"grid_l1_available,omitempty"`
+	GridL2Available                    *bool                   `json:"grid_l2_available,omitempty"`
+	GridL3Available                    *bool                   `json:"grid_l3_available,omitempty"`
+	GridBackup                         *GridBackupStatus       `json:"grid_backup"`
+	GridUsingBackup                    bool                    `json:"grid_using_backup"`
+	GridBackupObservedAt               *float64                `json:"grid_backup_observed_at"`
+	// PushSamples are private raw gateway observations; never decoded from controller JSON.
+	PushSamples         []PushSample           `json:"-"`
+	NativeESSObserved   bool                   `json:"-"`
+	InverterAvailable   *bool                  `json:"inverter_available,omitempty"`
 	UIConfig            map[string]interface{} `json:"ui_config,omitempty"`
 	DVCCLimits          map[string]interface{} `json:"dvcc_limits"`
 	Limits              map[string]interface{} `json:"limits,omitempty"`
@@ -116,17 +165,21 @@ type State struct {
 	GridLossRemaining   *float64               `json:"grid_loss_remaining"`
 	GridLossZeroApplied *bool                  `json:"grid_loss_zero_applied,omitempty"`
 	// Explicit false marks an invalidated direct measurement; absent allows legacy data.
-	TelemetryAvailable map[string]bool `json:"telemetry_available,omitempty"`
-	G3                 float64         `json:"g3"`
-	T3                 float64         `json:"t3"`
-	WaterValveMode     int             `json:"water_valve_mode"`
-	PumpMode           int             `json:"pump_mode"`
+	TelemetryAvailable  map[string]bool `json:"telemetry_available,omitempty"`
+	G3                  float64         `json:"g3"`
+	T3                  float64         `json:"t3"`
+	WaterValveMode      int             `json:"water_valve_mode"`
+	PumpMode            int             `json:"pump_mode"`
+	WaterPumpMode       int             `json:"water_pump_mode"`
+	GatewayCapabilities map[string]bool `json:"gateway_capabilities,omitempty"`
 	// Using interface for booleans to match reference
-	Booleans      map[string]interface{} `json:"booleans"`
-	Features      map[string]interface{} `json:"features"`
-	DailyStats    DailyStats             `json:"daily_stats"`
-	ESSMode       ESSMode                `json:"ess_mode"`
-	SolarForecast *SolarForecast         `json:"solar_forecast,omitempty"`
+	Booleans                 map[string]interface{} `json:"booleans"`
+	Features                 map[string]interface{} `json:"features"`
+	DailyStats               DailyStats             `json:"daily_stats"`
+	ESSMode                  ESSMode                `json:"ess_mode"`
+	ESSModeObservedAt        *float64               `json:"ess_mode_observed_at"`
+	ESSModeControlsAvailable bool                   `json:"ess_mode_controls_available"`
+	SolarForecast            *SolarForecast         `json:"solar_forecast,omitempty"`
 
 	// Core metrics
 	SolarTotal        float64        `json:"solar_total"`
@@ -174,9 +227,14 @@ type State struct {
 	// EV power is watts; ev_charging_kw is explicitly kilowatts.
 	// Sourced from Cerbo MQTT (N/<portal>/ev/<i>/... and
 	// N/<portal>/evcharger/<i>/...), never from Home Assistant.
-	CarSOC       float64 `json:"car_soc"`
-	EVChargingKW float64 `json:"ev_charging_kw"`
-	EVPower      float64 `json:"ev_power"`
+	CarChargingPower  float64       `json:"car_charging_power"`
+	CarSOC            float64       `json:"car_soc"`
+	EVChargingKW      float64       `json:"ev_charging_kw"`
+	EVPower           float64       `json:"ev_power"`
+	EVChargingPower   float64       `json:"ev_charging_power"`
+	EVPresent         bool          `json:"ev_present"`
+	EVChargerPresent  bool          `json:"evcharger_present"`
+	DiscoveredWaterEV []CerboDevice `json:"discovered_water_ev"`
 
 	// Water data - dbus-pump via Cerbo MQTT (level %, valve/pump running).
 	// No omitempty: a closed valve / empty tank are valid states that must
@@ -203,7 +261,8 @@ type State struct {
 	DoNotSupplyCharger  bool `json:"do_not_supply_charger,omitempty"`
 	SetLimitToEVCharger bool `json:"set_limit_to_ev_charger,omitempty"`
 	MinimizeCharging    bool `json:"minimize_charging,omitempty"`
-	DryRun              bool `json:"dry_run,omitempty"`
+	// Nil is unknown; an observed false must survive cloning and full snapshots.
+	DryRun *bool `json:"dry_run"`
 }
 
 // Clone returns a deep copy of State so callers can safely read maps/slices

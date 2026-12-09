@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,6 +21,7 @@ import (
 	"github.com/victron-venus/inverter-dashboard-go/internal/logging"
 	"github.com/victron-venus/inverter-dashboard-go/internal/metrics"
 	"github.com/victron-venus/inverter-dashboard-go/internal/mqtt"
+	"github.com/victron-venus/inverter-dashboard-go/internal/push"
 	"github.com/victron-venus/inverter-dashboard-go/internal/settings"
 	"github.com/victron-venus/inverter-dashboard-go/internal/state"
 	"github.com/victron-venus/inverter-dashboard-go/internal/tracing"
@@ -113,7 +115,6 @@ func main() {
 		"mqtt_host", cfg.MQTT.Host,
 		"mqtt_port", cfg.MQTT.Port,
 		"gateway_enabled", cfg.Gateway.Enabled,
-		"gateway_url", cfg.Gateway.URL,
 		"web_proto", proto,
 		"web_host", cfg.Web.Host,
 		"web_port", cfg.Web.Port,
@@ -140,11 +141,15 @@ func main() {
 	mqttConfigured := cfg.MQTTConfigured()
 	igwConfigured := cfg.GatewayConfigured()
 	if !mqttConfigured && !igwConfigured {
-		logger.Error(logging.DefaultContext(), "No telemetry source configured: set MQTT_HOST or enable gateway (GATEWAY_ENABLED + URL + Access credentials)")
+		logger.Error(logging.DefaultContext(), "No telemetry source configured: set MQTT_HOST or enable gateway (GATEWAY_ENABLED + HTTPS URL + bearer token or complete Access credentials)")
 		os.Exit(1)
 	}
 
+	pushService := push.NewService(push.Config{Enabled: cfg.WebPush.Enabled, DataDir: cfg.WebPush.DataDir, Subject: cfg.WebPush.Subject, Logger: logger.Logger})
+	defer pushService.Close()
+	pushService.Start()
 	mqttClient := mqtt.NewClient(cfg.MQTT.Host, cfg.MQTT.Port)
+	mqttClient.SetPushService(pushService)
 	// Water topics (dbus-pump on the Cerbo); empty portal ID disables
 	mqttClient.SetWaterConfig(cfg.Cerbo.PortalID, cfg.Cerbo.TankInstance, cfg.Cerbo.PumpInstance, cfg.Cerbo.ValveInstance)
 	// EV data (vehicle + charger) from Cerbo MQTT; empty portal ID disables
@@ -166,10 +171,12 @@ func main() {
 
 		haClient = homeassistant.NewClient(cfg.HomeAssistant)
 		if ov := settings.Overrides(); haClient != nil && len(ov) > 0 {
-			haClient.OverrideCredentials(
+			if err := haClient.OverrideCredentials(
 				strVal(ov["ha_url"]),
 				strVal(ov["ha_token"]),
-			)
+			); err != nil {
+				logger.Warn(logging.DefaultContext().With("component", "homeassistant"), "Ignoring invalid Home Assistant settings override", "error", err)
+			}
 		}
 		logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HA client created",
 			"configured", haClient != nil && haClient.IsDirectMode(),
@@ -236,11 +243,13 @@ func main() {
 			APIToken:           cfg.Gateway.APIToken,
 			PollInterval:       interval,
 			MapOptions: gateway.MapOptions{
-				TankInstance:      cfg.Cerbo.TankInstance,
-				PumpInstance:      cfg.Cerbo.PumpInstance,
-				ValveInstance:     cfg.Cerbo.ValveInstance,
-				EVInstance:        cfg.Cerbo.EVInstance,
-				EVChargerInstance: cfg.Cerbo.EVChargerInstance,
+				WaterInstancesConfigured: true,
+				TankInstance:             cfg.Cerbo.TankInstance,
+				PumpInstance:             cfg.Cerbo.PumpInstance,
+				ValveInstance:            cfg.Cerbo.ValveInstance,
+				EVInstance:               cfg.Cerbo.EVInstance,
+				EVChargerInstance:        cfg.Cerbo.EVChargerInstance,
+				EVInstancesConfigured:    true,
 			},
 		}, func(st *state.State) {
 			mqttClient.ApplyState(st)
@@ -307,7 +316,7 @@ func main() {
 	go checkVersion(cfg.GitHub.RawURL, logger)
 
 	// Create and configure HTTP server with tracing middleware
-	server := createServer(mqttClient, haClient, cfg, logger, tracer)
+	server := createServer(mqttClient, haClient, cfg, logger, tracer, pushService)
 
 	// Start server in a goroutine
 	go startServer(server, cfg, *sslCert, *sslKey, logger)
@@ -446,7 +455,7 @@ func logHAEntities(overlay homeassistant.Overlay, logger *logging.Logger) {
 	}
 }
 
-func createServer(mqttClient *mqtt.Client, haClient *homeassistant.Client, cfg *config.Config, logger *logging.Logger, tracer trace.Tracer) *gin.Engine {
+func createServer(mqttClient *mqtt.Client, haClient *homeassistant.Client, cfg *config.Config, logger *logging.Logger, tracer trace.Tracer, notifications ...*push.Service) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
 	router.Use(gin.Recovery())
@@ -462,6 +471,13 @@ func createServer(mqttClient *mqtt.Client, haClient *homeassistant.Client, cfg *
 	// No-op while DASHBOARD_SECRET is unset. /health and /metrics stay open
 	// for Docker healthchecks and Prometheus scraping.
 	router.Use(auth.Middleware(cfg.DashboardSecret))
+
+	service := push.NewService(push.Config{})
+	if len(notifications) > 0 && notifications[0] != nil {
+		service = notifications[0]
+	}
+	push.RegisterRoutes(router, service)
+	registerNotificationAssets(router, html.GetNotificationAsset)
 
 	// Serve Vue UI static assets (JS/CSS) from go:embed (works in Docker single-binary)
 	if assetsFS, err := html.VueAssetsFS(); err == nil {
@@ -488,11 +504,32 @@ func createServer(mqttClient *mqtt.Client, haClient *homeassistant.Client, cfg *
 	return router
 }
 
+func registerNotificationAssets(router *gin.Engine, readAsset func(string) ([]byte, bool)) {
+	for _, asset := range []struct{ name, mime string }{{"notifications-sw.js", "application/javascript; charset=utf-8"}, {"manifest.webmanifest", "application/manifest+json"}, {"notification-icon.svg", "image/svg+xml"}} {
+		router.GET("/"+asset.name, func(c *gin.Context) {
+			c.Header("Cache-Control", "no-cache")
+			if asset.name == "notifications-sw.js" {
+				c.Header("Service-Worker-Allowed", "/")
+			}
+			if data, ok := readAsset(asset.name); ok {
+				c.Data(http.StatusOK, asset.mime, data)
+			} else {
+				c.Status(http.StatusNotFound)
+			}
+		})
+	}
+
+}
+
 func startServer(server *gin.Engine, cfg *config.Config, sslCert string, sslKey string, logger *logging.Logger) {
 	addr := fmt.Sprintf("%s:%d", cfg.Web.Host, cfg.Web.Port)
 	if sslCert != "" && sslKey != "" {
 		logger.Info(logging.DefaultContext().With("component", "http"), "Starting HTTPS web server", "addr", addr)
-		if err := server.RunTLS(addr, sslCert, sslKey); err != nil {
+		httpsServer, err := newHTTPSServer(server.Handler(), addr, sslCert, sslKey)
+		if err == nil {
+			err = httpsServer.ListenAndServeTLS("", "")
+		}
+		if err != nil {
 			logger.Error(logging.DefaultContext().With("component", "http"), "Failed to start HTTPS server", "error", err)
 			os.Exit(1)
 		}
@@ -587,7 +624,6 @@ func apiStateHandler(mqttClient *mqtt.Client, haClients ...*homeassistant.Client
 		payload["ok"] = true
 		payload["has_mqtt_state"] = mqttClient.GetState() != nil
 		payload["portal_id"] = mqttClient.PortalID()
-		payload["mqtt_connected"] = mqttClient.IsConnected()
 		if st := mqttClient.GetState(); st != nil {
 			payload["control_version"] = st.Version
 		}
@@ -666,32 +702,54 @@ func strVal(v interface{}) string {
 // apiSettingsPostHandler validates and persists a settings patch.
 func apiSettingsPostHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if !auth.SameOrigin(c.Request) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "same-origin request required"})
+			return
+		}
+		media, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
+		if err != nil || media != "application/json" {
+			c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": "application/json required"})
+			return
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+
 		var patch map[string]interface{}
 		if err := c.ShouldBindJSON(&patch); err != nil {
 			c.JSON(400, gin.H{"error": "body must be a JSON object"})
 			return
 		}
 		if err := settings.Apply(patch); err != nil {
-			c.JSON(400, gin.H{"error": err.Error()})
+			if settings.IsValidationError(err) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			} else {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist settings"})
+			}
 			return
 		}
-		c.JSON(200, gin.H{"ok": true, "settings": settings.Get()})
+		c.JSON(200, gin.H{"ok": true, "settings": settings.Masked()})
 	}
 }
 
 // Health check
 type healthResponse struct {
-	Status        string    `json:"status"`
-	Version       string    `json:"version"`
-	Timestamp     time.Time `json:"timestamp"`
-	Clients       int       `json:"websocket_clients"`
-	MQTTConnected bool      `json:"mqtt_connected"`
-	LastStateAge  string    `json:"last_state_age,omitempty"`
+	Status           string    `json:"status"`
+	Version          string    `json:"version"`
+	Timestamp        time.Time `json:"timestamp"`
+	Clients          int       `json:"websocket_clients"`
+	DataSource       string    `json:"data_source"`
+	MQTTConnected    bool      `json:"mqtt_connected"`
+	GatewayConnected bool      `json:"gateway_connected"`
+	NativeConnected  bool      `json:"native_connected"`
+	LastStateAge     string    `json:"last_state_age,omitempty"`
 }
 
 func healthHandler(mqttClient *mqtt.Client) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		connected := mqttClient.IsConnected()
+		transport := mqttClient.TransportStatus()
+		connected, _ := transport["native_connected"].(bool)
+		mqttConnected, _ := transport["mqtt_connected"].(bool)
+		gatewayConnected, _ := transport["gateway_connected"].(bool)
+		dataSource, _ := transport["data_source"].(string)
 		lastState := mqttClient.LastStateTime()
 		age := time.Since(lastState)
 
@@ -701,12 +759,15 @@ func healthHandler(mqttClient *mqtt.Client) gin.HandlerFunc {
 		}
 
 		c.JSON(200, healthResponse{
-			Status:        status,
-			Version:       version.GetCurrent(),
-			Timestamp:     time.Now().UTC(),
-			Clients:       websocket.GetConnectedCount(),
-			MQTTConnected: connected,
-			LastStateAge:  age.Truncate(time.Second).String(),
+			Status:           status,
+			Version:          version.GetCurrent(),
+			Timestamp:        time.Now().UTC(),
+			Clients:          websocket.GetConnectedCount(),
+			DataSource:       dataSource,
+			MQTTConnected:    mqttConnected,
+			GatewayConnected: gatewayConnected,
+			NativeConnected:  connected,
+			LastStateAge:     age.Truncate(time.Second).String(),
 		})
 	}
 }

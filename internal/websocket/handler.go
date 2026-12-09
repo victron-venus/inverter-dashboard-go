@@ -2,14 +2,17 @@ package websocket
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
-	"net/http"
+	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/victron-venus/inverter-dashboard-go/internal/auth"
 	"github.com/victron-venus/inverter-dashboard-go/internal/homeassistant"
 	"github.com/victron-venus/inverter-dashboard-go/internal/settings"
 	"github.com/victron-venus/inverter-dashboard-go/internal/state"
@@ -41,18 +44,22 @@ type HAClient interface {
 
 // Message represents a WebSocket message from client
 type Message struct {
-	Action   string                 `json:"action"`
-	Entity   string                 `json:"entity,omitempty"`
-	ID       string                 `json:"id,omitempty"`
-	Value    interface{}            `json:"value,omitempty"`
-	Position interface{}            `json:"position,omitempty"`
-	MPAction string                 `json:"mp_action,omitempty"`
-	Which    string                 `json:"which,omitempty"`
-	Mode     interface{}            `json:"mode,omitempty"`
-	Min      float64                `json:"min,omitempty"`
-	Max      float64                `json:"max,omitempty"`
-	Interval float64                `json:"interval,omitempty"`
-	Settings map[string]interface{} `json:"settings,omitempty"`
+	State     interface{}            `json:"state,omitempty"`
+	Action    string                 `json:"action"`
+	RequestID string                 `json:"request_id,omitempty"`
+	Revision  string                 `json:"revision,omitempty"`
+	Plan      interface{}            `json:"plan,omitempty"`
+	Entity    string                 `json:"entity,omitempty"`
+	ID        string                 `json:"id,omitempty"`
+	Value     interface{}            `json:"value,omitempty"`
+	Position  interface{}            `json:"position,omitempty"`
+	MPAction  string                 `json:"mp_action,omitempty"`
+	Which     string                 `json:"which,omitempty"`
+	Mode      interface{}            `json:"mode,omitempty"`
+	Min       float64                `json:"min,omitempty"`
+	Max       float64                `json:"max,omitempty"`
+	Interval  float64                `json:"interval,omitempty"`
+	Settings  map[string]interface{} `json:"settings,omitempty"`
 }
 
 // State represents the complete state sent to clients
@@ -66,14 +73,14 @@ type State struct {
 
 var (
 	upgrader = websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool {
-			return true // Allow all origins for simplicity
-		},
+		CheckOrigin: auth.SameOrigin,
 	}
 
 	// Connected clients
 	clients   = make(map[*websocket.Conn]bool)
 	clientsMu sync.RWMutex
+	// Serialize frames without holding the registry lock used by health checks.
+	writesMu sync.Mutex
 
 	latestVersion string
 	latestMu      sync.RWMutex
@@ -134,13 +141,20 @@ func HandleWebSocket(c *gin.Context, mqttClient MQTTCommander, haClient HAClient
 		return
 	}
 
-	// Register and initialize under the same lock used by broadcasts so an
-	// MQTT update cannot write to this connection during its initial frame.
+	conn.SetReadLimit(1 << 20)
+
+	// Serialize initialization with broadcasts, but keep registry reads available
+	// while a peer is slow or stops reading its initial frame.
+	writesMu.Lock()
 	clientsMu.Lock()
 	clients[conn] = true
 	clientCount := len(clients)
-	err = sendInitialState(conn, mqttClient, haClient)
 	clientsMu.Unlock()
+	err = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if err == nil {
+		err = sendInitialState(conn, mqttClient, haClient)
+	}
+	writesMu.Unlock()
 
 	log.Printf("WebSocket client connected (%d total)", clientCount)
 
@@ -161,9 +175,25 @@ func HandleWebSocket(c *gin.Context, mqttClient MQTTCommander, haClient HAClient
 			break
 		}
 
-		// Handle the action
-		if err := handleMessage(msg, mqttClient, haClient); err != nil {
-			log.Printf("Failed to handle message: %v", err)
+		// Report request acceptance separately from authoritative telemetry.
+		actionErr := handleMessage(msg, mqttClient, haClient)
+		if actionErr != nil {
+			log.Printf("Control request rejected: action=%s", msg.Action)
+		}
+		if state.ValidRequestID(msg.RequestID) {
+			reply := map[string]interface{}{"type": "command_result", "action": msg.Action, "request_id": msg.RequestID, "status": "accepted"}
+			if actionErr != nil {
+				reply = map[string]interface{}{"type": "command_error", "action": msg.Action, "request_id": msg.RequestID, "error": "Command was not confirmed; check current connection and retry."}
+			}
+			writesMu.Lock()
+			writeErr := conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			if writeErr == nil {
+				writeErr = conn.WriteJSON(reply)
+			}
+			writesMu.Unlock()
+			if writeErr != nil {
+				break
+			}
 		}
 
 		var broadcastOverlay homeassistant.Overlay
@@ -200,19 +230,16 @@ func buildPayload(mqttClient MQTTCommander, haClient HAClient, overlay homeassis
 		overlay = homeassistant.Overlay{}
 	}
 	payload := mergeStates(mqttState, overlay, managedKeys)
-	uiConfig := make(map[string]interface{})
-	if controllerConfig, ok := payload["ui_config"].(map[string]interface{}); ok {
-		for key, value := range controllerConfig {
-			uiConfig[key] = value
-		}
-	}
-	if haClient != nil {
-		for key, value := range haClient.GetUIConfig() {
-			uiConfig[key] = value
-		}
-		if buttons := haClient.GetBooleanButtons(); len(buttons) > 0 {
-			uiConfig["boolean_buttons"] = buttons
-		}
+	uiConfig := mergeUIConfig(payload["ui_config"], haClient)
+	mergeHomeButtonStates(payload, uiConfig, overlay, haClient != nil && haClient.IsDirectMode())
+	payload["ha_controls_available"] = false
+	payload["ha_observed_at"] = nil
+	if ha, ok := haClient.(interface {
+		ControlsAvailable() bool
+		ObservedAt() *float64
+	}); ok {
+		payload["ha_controls_available"] = ha.ControlsAvailable()
+		payload["ha_observed_at"] = ha.ObservedAt()
 	}
 	payload["console"] = console
 	payload["dashboard_version"] = version.GetCurrent()
@@ -221,16 +248,69 @@ func buildPayload(mqttClient MQTTCommander, haClient HAClient, overlay homeassis
 	if connection, ok := mqttClient.(interface{ IsConnected() bool }); ok {
 		payload["mqtt_connected"] = connection.IsConnected()
 	}
-	uiConfig["settings"] = settings.Get()
+	if transport, ok := mqttClient.(interface{ TransportStatus() map[string]interface{} }); ok {
+		for key, value := range transport.TransportStatus() {
+			payload[key] = value
+		}
+	}
+	uiConfig["settings"] = settings.Masked()
 	payload["ui_config"] = uiConfig
+	payload["controller_controls_available"] = false
+	if controller, ok := mqttClient.(interface{ CanControlInverter() bool }); ok {
+		payload["controller_controls_available"] = controller.CanControlInverter()
+	}
 	payload["water_controls_available"] = false
 	if water, ok := mqttClient.(interface{ CanControlWater() bool }); ok {
 		payload["water_controls_available"] = water.CanControlWater()
+	}
+	if water, ok := mqttClient.(interface{ CanControlWaterDevice(string) bool }); ok {
+		payload["water_pump_controls_available"] = water.CanControlWaterDevice("pump")
+		payload["water_valve_controls_available"] = water.CanControlWaterDevice("valve")
 	}
 	if len(console) > 20 {
 		payload["console"] = console[len(console)-20:]
 	}
 	return payload
+}
+
+func mergeUIConfig(controller interface{}, haClient HAClient) map[string]interface{} {
+	uiConfig := make(map[string]interface{})
+	if controllerConfig, ok := controller.(map[string]interface{}); ok {
+		for key, value := range controllerConfig {
+			uiConfig[key] = value
+		}
+	}
+	// Only operator configuration selects Home entities, including an empty list.
+	uiConfig["home_buttons"] = []homeassistant.Button{}
+	if haClient != nil {
+		for key, value := range haClient.GetUIConfig() {
+			uiConfig[key] = value
+		}
+		if buttons := haClient.GetBooleanButtons(); len(buttons) > 0 {
+			uiConfig["boolean_buttons"] = buttons
+		}
+	}
+	return uiConfig
+}
+
+func mergeHomeButtonStates(payload, uiConfig map[string]interface{}, overlay homeassistant.Overlay, direct bool) {
+	buttons, _ := uiConfig["home_buttons"].([]homeassistant.Button)
+	booleans, _ := payload["booleans"].(map[string]interface{})
+	if booleans == nil {
+		booleans = make(map[string]interface{})
+		payload["booleans"] = booleans
+	}
+	for _, button := range buttons {
+		if homeassistant.IsMQTTOwnedKey(button.StateKey) {
+			continue
+		}
+		booleans[button.StateKey] = nil
+		if direct && overlay.HADirectConnected {
+			if value, ok := overlay.AdditionalFields[button.StateKey].(bool); ok {
+				booleans[button.StateKey] = value
+			}
+		}
+	}
 }
 
 // sendInitialState sends the same complete snapshot returned by /api/state.
@@ -286,19 +366,53 @@ func handleMessage(msg Message, mqttClient MQTTCommander, haClient HAClient) err
 		}
 		return nil
 	case "toggle":
+		if state.IsControlFlag(msg.Entity) {
+			return handleControllerToggle(msg.Entity, msg.State, mqttClient)
+		}
 		return handleToggle(msg.Entity, mqttClient, haClient)
 	case "press":
 		return handlePress(msg.Entity, mqttClient, haClient)
 	case "setpoint":
 		return mqttClient.PublishCommand("setpoint", map[string]interface{}{"value": msg.Value})
 	case "dry_run":
-		return mqttClient.PublishCommand("dry_run", map[string]interface{}{})
+		return handleDryRun(msg.Value, mqttClient)
 	case "limits":
 		return mqttClient.PublishCommand("limits", map[string]interface{}{
 			"min": msg.Min,
 			"max": msg.Max,
 		})
+	case "set_setpoint_override", "electricity_tariff":
+		name := msg.Action
+		payload := map[string]interface{}{"plan": msg.Plan, "revision": msg.Revision, "request_id": msg.RequestID}
+		if name == "set_setpoint_override" {
+			name = "setpoint_override"
+			payload = map[string]interface{}{"value": msg.Value, "request_id": msg.RequestID}
+			if err := state.ValidateOverride(payload); err != nil {
+				return err
+			}
+		} else if err := state.ValidateTariff(payload); err != nil {
+			return err
+		}
+		if capability, ok := mqttClient.(interface{ CanControllerCommand(string, any) bool }); !ok || !capability.CanControllerCommand(name, payload) {
+			return fmt.Errorf("wait for live supported controller telemetry")
+		}
+		return mqttClient.PublishCommand(name, payload)
+	case "set_ess_mode":
+		payload := map[string]interface{}{"mode": msg.Mode, "request_id": msg.RequestID}
+		if err := state.ValidateESSSelection(payload); err != nil {
+			return err
+		}
+		if err := requireController(mqttClient); err != nil {
+			return err
+		}
+		if capability, ok := mqttClient.(interface{ CanSelectESSMode() bool }); !ok || !capability.CanSelectESSMode() {
+			return fmt.Errorf("wait for live supported ESS telemetry with dry run disabled")
+		}
+		return mqttClient.PublishCommand("set_ess_mode", payload)
 	case "ess_mode":
+		if err := requireController(mqttClient); err != nil {
+			return err
+		}
 		return mqttClient.PublishCommand("ess_mode", map[string]interface{}{})
 	case "loop_interval":
 		interval := msg.Interval
@@ -340,9 +454,11 @@ func handleToggle(entityID string, mqttClient MQTTCommander, haClient HAClient) 
 	if entityID == "" {
 		return fmt.Errorf("entity ID required for toggle")
 	}
-	if homeassistant.IsControlFlag(entityID) {
-		parts := strings.Split(entityID, ".")
-		return mqttClient.PublishCommand("toggle", map[string]interface{}{"entity": parts[len(parts)-1]})
+	if state.IsControlFlag(entityID) {
+		return handleControllerToggle(entityID, nil, mqttClient)
+	}
+	if strings.Contains(entityID, ".") && (haClient == nil || !haClient.IsDirectMode() || !haClient.IsToggleAllowed(entityID)) {
+		return fmt.Errorf("home entity is not configured for direct Home Assistant control")
 	}
 	if strings.HasPrefix(entityID, "button.") {
 		return handlePress(entityID, mqttClient, haClient)
@@ -386,6 +502,9 @@ func handlePress(entityID string, mqttClient MQTTCommander, haClient HAClient) e
 	if entityID == "" {
 		return fmt.Errorf("entity ID required for press")
 	}
+	if strings.Contains(entityID, ".") && (haClient == nil || !haClient.IsDirectMode()) {
+		return fmt.Errorf("home entity is not configured for direct Home Assistant control")
+	}
 
 	if haClient != nil && haClient.IsDirectMode() {
 		if !haClient.IsToggleAllowed(entityID) || !strings.HasPrefix(entityID, "button.") {
@@ -404,10 +523,18 @@ func handlePress(entityID string, mqttClient MQTTCommander, haClient HAClient) e
 func removeClient(conn *websocket.Conn) {
 	clientsMu.Lock()
 	delete(clients, conn)
+	remaining := len(clients)
 	clientsMu.Unlock()
 
-	conn.Close()
-	log.Printf("WebSocket client disconnected (%d remaining)", len(clients))
+	closeConnection(conn)
+	log.Printf("WebSocket client disconnected (%d remaining)", remaining)
+}
+
+func closeConnection(conn *websocket.Conn) {
+	// A failed broadcast and the read loop can both remove the same peer.
+	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Printf("Failed to close WebSocket connection: %v", err)
+	}
 }
 
 // SetLatestVersion sets the latest version (called from version checker)
@@ -438,24 +565,33 @@ func getKeys(m map[string]interface{}) []string {
 func BroadcastState(mqttClient MQTTCommander, haClient HAClient, overlay homeassistant.Overlay) error {
 	payload := buildPayload(mqttClient, haClient, overlay)
 
-	// Broadcast to all clients with per-client exception handling (matches Python)
-	// Use write lock to prevent concurrent websocket writes
-	clientsMu.Lock()
-	defer clientsMu.Unlock()
+	// Gorilla allows one concurrent writer per connection. Registry reads must
+	// remain available during network writes, including slow or failed peers.
+	writesMu.Lock()
+	defer writesMu.Unlock()
+	clientsMu.RLock()
+	peers := make([]*websocket.Conn, 0, len(clients))
+	for conn := range clients {
+		peers = append(peers, conn)
+	}
+	clientsMu.RUnlock()
 
 	message, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal payload: %w", err)
 	}
 
-	log.Printf("Broadcasting to %d clients", len(clients))
+	log.Printf("Broadcasting to %d clients", len(peers))
 
 	// Send to each client individually, catching errors per client (matches Python try/except)
-	for conn := range clients {
-		if err := conn.WriteMessage(websocket.TextMessage, message); err != nil {
+	for _, conn := range peers {
+		err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		if err == nil {
+			err = conn.WriteMessage(websocket.TextMessage, message)
+		}
+		if err != nil {
 			log.Printf("Failed to send to client: %v", err)
-			delete(clients, conn)
-			conn.Close()
+			removeClient(conn)
 		}
 	}
 
@@ -483,7 +619,7 @@ func CloseAll() {
 	defer clientsMu.Unlock()
 
 	for conn := range clients {
-		conn.Close()
+		closeConnection(conn)
 		delete(clients, conn)
 	}
 }

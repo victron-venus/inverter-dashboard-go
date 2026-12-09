@@ -12,18 +12,19 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/victron-venus/inverter-dashboard-go/internal/push"
 	"github.com/victron-venus/inverter-dashboard-go/internal/state"
 	"github.com/victron-venus/inverter-dashboard-go/internal/version"
 )
 
-const keepaliveInterval = 45 * time.Second
+const keepaliveInterval = 20 * time.Second
 
 var inverterStates = map[int]string{0: "Off", 1: "Low Power", 2: "Fault", 3: "Bulk", 4: "Absorption", 5: "Float", 6: "Storage", 7: "Equalize", 8: "Passthru", 9: "Inverting", 10: "Power assist", 11: "Power supply", 252: "External control"}
 
 // CerboOptions selects explicitly configured device instances; zero is a valid instance.
 type CerboOptions struct{ TankInstance, PumpInstance, ValveInstance, EVInstance, EVChargerInstance int }
 
-var directFields = []string{"g1", "g2", "g3", "gt", "t1", "t2", "t3", "tt", "bv", "bc", "bp", "battery_soc", "battery_voltage", "battery_current", "battery_power", "setpoint", "inverter_state", "solar_total", "mppt_total", "pv_total", "pv_inverter_total", "batteries", "mppt_chargers", "mppt_individual", "pv_inverters", "loads", "load_names", "ev_power", "ev_charging_kw", "car_soc", "water_level", "water_valve", "pump_switch", "water_valve_mode", "pump_mode"}
+var directFields = []string{"grid_l1_available", "grid_l2_available", "grid_l3_available", "g1", "g2", "g3", "gt", "t1", "t2", "t3", "tt", "bv", "bc", "bp", "battery_soc", "battery_voltage", "battery_current", "battery_power", "setpoint", "inverter_state", "solar_total", "mppt_total", "pv_total", "pv_inverter_total", "batteries", "mppt_chargers", "mppt_individual", "pv_inverters", "loads", "load_names", "ev_power", "car_charging_power", "ev_charging_kw", "ev_charging_power", "car_soc", "ev_present", "evcharger_present", "discovered_water_ev", "ess_mode", "water_level", "water_valve", "pump_switch", "water_valve_mode", "pump_mode", "water_pump_mode"}
 
 func emptyAvailability() map[string]bool {
 	m := map[string]bool{}
@@ -33,8 +34,8 @@ func emptyAvailability() map[string]bool {
 	return m
 }
 
-// VoltageSOC remains for source compatibility. Telemetry never estimates SOC
-// from voltage: the relationship depends on chemistry, temperature and load.
+// VoltageSOC matches the desktop dashboard's configured 40–54.4 V pack estimate.
+// Individual battery rows retain their device-reported SOC.
 func VoltageSOC(v float64) float64 {
 	return math.Round(math.Max(0, math.Min(100, (v-40)/(54.4-40)*100)))
 }
@@ -130,7 +131,13 @@ func (d leaves) dcPower() (float64, bool) {
 	i, hi := d.num("Dc/0/Current")
 	return v * i, hv && hi
 }
-func (d leaves) enabled() bool { n, ok := d.num("Connected"); return !ok || n != 0 }
+func (d leaves) enabled() bool {
+	if _, exists := d["Connected"]; !exists {
+		return true
+	}
+	n, ok := d.num("Connected")
+	return ok && n == 1
+}
 func devices(all map[string]map[string]interface{}, kind string) map[string]leaves {
 	out := map[string]leaves{}
 	for path, value := range all[kind] {
@@ -168,6 +175,17 @@ func firstNum(ds map[string]leaves, paths ...string) (float64, bool) {
 	return 0, false
 }
 
+// firstLeaf preserves an explicitly unknown authoritative measurement.
+func firstLeaf(ds map[string]leaves, path string) (float64, bool, bool) {
+	for _, id := range sortedStringKeys(ds) {
+		if raw, exists := ds[id][path]; exists {
+			n, valid := number(raw)
+			return n, valid, true
+		}
+	}
+	return 0, false, false
+}
+
 // cerboOverlay is the canonical reducer for LAN messages and gateway snapshots.
 // Metadata alone never claims an unrelated scalar measurement.
 func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[string]interface{} {
@@ -180,11 +198,11 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 	sys, grid, vebus := devices(all, "system"), devices(all, "grid"), devices(all, "vebus")
 	for phase := 1; phase <= 3; phase++ {
 		p := fmt.Sprintf("L%d", phase)
-		n, ok := firstNum(sys, "Ac/Grid/"+p+"/Power")
-		if !ok {
-			n, ok = firstNum(grid, "Ac/"+p+"/Power")
+		n, ok, seen := firstLeaf(sys, "Ac/Grid/"+p+"/Power")
+		if !seen {
+			n, ok, seen = firstLeaf(grid, "Ac/"+p+"/Power")
 		}
-		if !ok { // Active input is grid only when systemcalc identifies it as mains/shore.
+		if !seen { // Active input is grid only when systemcalc identifies it as mains/shore.
 			input, known := firstNum(sys, "Ac/ActiveIn/Source")
 			if known && (input == 1 || input == 3) {
 				for _, id := range sortedStringKeys(vebus) {
@@ -197,6 +215,9 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 					}
 				}
 			}
+		}
+		if seen || ok {
+			out[fmt.Sprintf("grid_l%d_available", phase)] = ok
 		}
 		put(fmt.Sprintf("g%d", phase), n, ok)
 		n, ok = firstNum(sys, "Ac/Consumption/"+p+"/Power")
@@ -215,7 +236,7 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 				have = true
 			}
 		}
-		if !have && group.total == "gt" {
+		if !have && group.total == "gt" && out["grid_l1_available"] == nil && out["grid_l2_available"] == nil && out["grid_l3_available"] == nil {
 			total, have = firstNum(grid, "Ac/Power")
 		}
 		put(group.total, total, have)
@@ -260,8 +281,8 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 	if len(bats) > 0 {
 		out["batteries"] = batteryList
 	}
-	// The systemcalc-selected battery is authoritative. Device fallback is safe
-	// only for an explicit monitor instance or one unambiguous battery service.
+	// Prefer the real SmartShunt for bank metrics, matching inverter-desktop.
+	// Never sum overlapping battery strings or virtual bank services.
 	selected := ""
 	if n, ok := firstNum(sys, "Dc/Battery/Instance"); ok {
 		selected = strconv.Itoa(int(n))
@@ -272,8 +293,27 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 		}
 	}
 	battery := bats[selected]
-	for _, f := range []struct{ key, alias, system, path string }{{"battery_voltage", "bv", "Voltage", "Dc/0/Voltage"}, {"battery_current", "bc", "Current", "Dc/0/Current"}, {"battery_power", "bp", "Power", "Dc/0/Power"}, {"battery_soc", "", "Soc", "Soc"}} {
-		n, ok := firstNum(sys, "Dc/Battery/"+f.system)
+	var shunt leaves
+	for _, id := range sortedStringKeys(bats) {
+		d := bats[id]
+		if strings.Contains(strings.ToLower(deviceName(d, "")), "shunt") {
+			if shunt == nil {
+				shunt = d
+			}
+			if _, valid := d.num("Dc/0/Voltage"); valid {
+				shunt = d
+				break
+			}
+		}
+	}
+	for _, f := range []struct{ key, alias, system, path string }{{"battery_voltage", "bv", "Voltage", "Dc/0/Voltage"}, {"battery_current", "bc", "Current", "Dc/0/Current"}, {"battery_power", "bp", "Power", "Dc/0/Power"}} {
+		n, ok := shunt.num(f.path)
+		if f.key == "battery_power" {
+			n, ok = shunt.dcPower()
+		}
+		if !ok {
+			n, ok = firstNum(sys, "Dc/Battery/"+f.system)
+		}
 		if !ok {
 			if f.key == "battery_power" {
 				n, ok = battery.dcPower()
@@ -282,8 +322,15 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 			}
 		}
 		put(f.key, n, ok)
-		if f.alias != "" {
-			put(f.alias, n, ok)
+		put(f.alias, n, ok)
+		if f.key == "battery_voltage" {
+			voltage, known := shunt.num("Dc/0/Voltage")
+			if !known {
+				voltage, known = firstNum(sys, "Dc/Battery/Voltage")
+			}
+			if known {
+				out["battery_soc"] = VoltageSOC(voltage)
+			}
 		}
 	}
 
@@ -363,14 +410,7 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 		d := ac[id]
 		if p, ok := d.acPower(); ok {
 			name := deviceName(d, "AC Load "+id)
-			key := name
-			if strings.HasPrefix(name, "AC Load ") {
-				key = strings.ToLower(strings.ReplaceAll(name, " ", "_"))
-			}
-			if _, exists := loads[key]; exists {
-				key += "_" + id
-			}
-			loads[key] = p
+			loads[id] = p
 			loadNames[id] = name
 		}
 	}
@@ -383,19 +423,28 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 		inst      int
 		path, key string
 		scale     float64
-	}{{"tank", o.TankInstance, "Level", "water_level", 1}, {"ev", o.EVInstance, "Soc", "car_soc", 1}, {"ev", o.EVInstance, "Ac/Power", "ev_power", 1}, {"evcharger", o.EVChargerInstance, "Ac/Power", "ev_charging_kw", .001}, {"pump", o.PumpInstance, "State", "pump_switch", 1}, {"pump", o.ValveInstance, "State", "water_valve", 1}, {"pump", o.PumpInstance, "Mode", "pump_mode", 1}, {"pump", o.ValveInstance, "Mode", "water_valve_mode", 1}} {
+	}{{"tank", o.TankInstance, "Level", "water_level", 1}, {"pump", o.PumpInstance, "State", "pump_switch", 1}, {"pump", o.ValveInstance, "State", "water_valve", 1}, {"pump", o.PumpInstance, "Mode", "pump_mode", 1}, {"pump", o.ValveInstance, "Mode", "water_valve_mode", 1}} {
 		d := devices(all, f.kind)[strconv.Itoa(f.inst)]
 		if n, ok := d.num(f.path); ok {
 			switch f.key {
 			case "pump_switch", "water_valve":
-				out[f.key] = n != 0
+				if n == 0 || n == 1 {
+					out[f.key] = n == 1
+				}
 			case "pump_mode", "water_valve_mode":
-				out[f.key] = int(n)
+				if n >= 0 && n <= 2 && n == math.Trunc(n) {
+					out[f.key] = int(n)
+				}
 			default:
 				out[f.key] = n * f.scale
 			}
 		}
 	}
+	if mode, ok := out["pump_mode"]; ok {
+		out["water_pump_mode"] = mode
+	}
+	applyEVOverlay(all, o, out)
+	applyESSOverlay(all, out)
 	return out
 }
 
@@ -434,6 +483,12 @@ func clearStateField(st *state.State, key string) {
 func (c *Client) applyCerboOverlays() {
 	c.initCerboMaps()
 	out := cerboOverlay(c.cerboLeaves, c.options())
+	for path := range c.cerboLeaves["settings"] {
+		if strings.HasSuffix(path, "/Settings/CGwacs/Hub4Mode") {
+			c.cerboOwned["ess_mode"] = true
+		}
+	}
+	c.state.NativeESSObserved = c.cerboOwned["ess_mode"]
 	for key := range c.cerboOwned {
 		if _, ok := out[key]; !ok {
 			clearStateField(c.state, key)
@@ -449,30 +504,48 @@ func (c *Client) applyCerboOverlays() {
 	}
 	raw, _ := json.Marshal(out)
 	_ = json.Unmarshal(raw, c.state)
+	if c.controllerESSMode != nil && c.controllerESSMode.SelectionSupported {
+		c.state.ESSMode = *c.controllerESSMode
+	}
 }
 func (c *Client) mergeDaemonState(data map[string]interface{}) {
 	c.initCerboMaps()
 	clean := map[string]interface{}{}
 	for key, value := range data {
-		if !c.cerboOwned[key] && key != "telemetry_available" {
-			clean[key] = value
+		if c.cerboOwned[key] || key == "telemetry_available" || isNativeSectionField(key) {
+			continue
 		}
-	}
-	raw, err := json.Marshal(clean)
-	if err != nil {
-		return
-	}
-	if err = json.Unmarshal(raw, c.state); err != nil {
-		log.Printf("Invalid inverter/state: %v", err)
-		return
+		// One malformed optional field must not suppress valid controller flags.
+		raw, err := json.Marshal(map[string]interface{}{key: value})
+		if err != nil {
+			continue
+		}
+		if err = json.Unmarshal(raw, c.state); err != nil {
+			log.Printf("Invalid inverter/state field: %v", err)
+			continue
+		}
+		clean[key] = value
 	}
 	for _, key := range directFields {
 		if v, ok := clean[key]; ok && v != nil {
 			c.state.TelemetryAvailable[key] = true
 		}
 	}
+	if !c.cerboOwned["ess_mode"] {
+		c.state.TelemetryAvailable["ess_mode"] = false
+	}
+	ApplyControllerSnapshot(c.state, data)
 	c.state.DashboardVersion = version.GetCurrent()
 	c.applyCerboOverlays()
+}
+
+func isNativeSectionField(key string) bool {
+	switch key {
+	case "g1", "g2", "g3", "gt", "t1", "t2", "t3", "tt", "setpoint_override", "setpoint_override_observed_at", "setpoint_override_controls_available", "electricity_tariff_observed_at", "electricity_tariff_controls_available", "grid_l1_available", "grid_l2_available", "grid_l3_available", "grid_backup_observed_at", "loads", "load_names", "water_level", "pump_switch", "water_valve", "pump_mode", "water_pump_mode", "water_valve_mode", "battery_soc", "gateway_capabilities", "telemetry", "car_soc", "ev_power", "car_charging_power", "ev_charging_kw", "ev_charging_power",
+		"ev_present", "evcharger_present", "discovered_water_ev", "ess_mode_observed_at", "ess_mode_controls_available":
+		return true
+	}
+	return false
 }
 
 // CerboSnapshotToState maps a complete gateway snapshot with the exact LAN
@@ -485,7 +558,7 @@ func CerboSnapshotToState(all map[string]map[string]interface{}, o CerboOptions)
 
 func supportedKind(kind string) bool {
 	switch kind {
-	case "system", "grid", "battery", "solarcharger", "pvinverter", "vebus", "acload", "tank", "pump", "ev", "evcharger":
+	case "system", "grid", "battery", "solarcharger", "pvinverter", "vebus", "acload", "tank", "pump", "ev", "evcharger", "settings":
 		return true
 	}
 	return false
@@ -522,6 +595,11 @@ func (c *Client) handleCerboDevice(topic string, payload []byte) bool {
 		return false
 	}
 	path := strings.Join(parts[4:], "/")
+	if path == "Connected" && value != nil {
+		if n, ok := number(value); !ok || (n != 0 && n != 1) {
+			value = nil
+		}
+	}
 	// Numeric paths accept JSON numbers only. Metadata accepts strings; a null
 	// explicitly invalidates either. Booleans/numeric strings are not readings.
 	if value != nil {
@@ -549,6 +627,7 @@ func (c *Client) handleCerboDevice(topic string, payload []byte) bool {
 		}
 	}
 	c.cerboLeaves[kind][instance+"/"+path] = value
+	c.nativeLastSeen = time.Now()
 	c.applyCerboOverlays()
 	return true
 }
@@ -567,8 +646,13 @@ func validPortal(portal string) bool {
 	}
 	return true
 }
-func (c *Client) acceptPortal(portal string) bool {
+func (c *Client) acceptPortal(portal string, generation, session uint64) bool {
 	if !validPortal(portal) {
+		return false
+	}
+	c.gatewayMu.RLock()
+	defer c.gatewayMu.RUnlock()
+	if c.gatewayMode || generation != c.pushGenerationNow() || session != c.mqttSession.Load() {
 		return false
 	}
 	c.stateMu.Lock()
@@ -580,47 +664,98 @@ func (c *Client) acceptPortal(portal string) bool {
 	return true
 }
 func (c *Client) onCerboLiveMessage(_ mqtt.Client, msg mqtt.Message) {
+	c.applyCerboMessage(msg, c.pushGenerationNow(), c.mqttSession.Load())
+}
+func (c *Client) applyCerboMessage(msg mqtt.Message, generation, session uint64) {
+	if generation != c.pushGenerationNow() {
+		return
+	}
 	parts := strings.Split(msg.Topic(), "/")
 	if len(parts) < 3 || parts[0] != "N" {
 		return
 	}
-	value, valid := parseCerboPayload(msg.Payload())
-	if !valid && len(msg.Payload()) != 0 {
+	previous, valid := c.validateCerboMessagePayload(parts, msg.Payload())
+	if !valid {
 		return
 	}
-	previous := c.PortalID()
-	if previous == "" {
-		if !valid || value == nil {
-			return
-		}
-		if _, ok := value.(bool); ok {
-			return
-		}
-		if text, ok := value.(string); ok && strings.TrimSpace(text) == "" {
-			return
-		}
-	}
-	if !c.acceptPortal(parts[1]) {
+	if !c.acceptPortal(parts[1], generation, session) {
 		return
 	}
 	if previous == "" {
 		log.Printf("Discovered Cerbo portal %s from native MQTT", parts[1])
-		go c.refreshPortal(parts[1])
+		go c.refreshPortal(parts[1], session)
 	}
 	if len(parts) == 3 {
 		return
 	} // heartbeat/keepalive discovery has no measurement leaf.
 	if parts[2] == "platform" && strings.Contains(msg.Topic(), "/Notifications/") {
-		c.onPlatformNotificationMessage(nil, msg)
+		c.applyPlatformNotification(msg, generation, session)
 		return
 	}
 	if strings.Contains(msg.Topic(), "/Alarms/") {
-		c.onAlarmMessage(nil, msg)
+		c.applyCerboAlarm(msg, generation, session)
+		return
+	}
+	c.applyCerboDeviceMessage(msg, parts, generation, session)
+}
+
+// validateCerboMessagePayload allows selected-mode tombstones to revoke command
+// receipts, but requires a real value before discovering an unknown portal.
+func (c *Client) validateCerboMessagePayload(parts []string, payload []byte) (string, bool) {
+	value, valid := parseCerboPayload(payload)
+	previous := c.PortalID()
+	selectedMode := previous != "" && parts[1] == previous && len(parts) == 5 && parts[2] == "pump" && parts[4] == "Mode"
+	if !valid && len(payload) != 0 && !selectedMode {
+		return previous, false
+	}
+	if previous != "" {
+		return previous, true
+	}
+	if !valid || value == nil {
+		return previous, false
+	}
+	switch value := value.(type) {
+	case bool:
+		return previous, false
+	case string:
+		return previous, strings.TrimSpace(value) != ""
+	default:
+		return previous, true
+	}
+}
+
+func (c *Client) applyCerboAlarm(msg mqtt.Message, generation, session uint64) {
+	c.gatewayMu.RLock()
+	defer c.gatewayMu.RUnlock()
+	if c.gatewayMode || generation != c.pushGenerationNow() || session != c.mqttSession.Load() {
+		return
+	}
+	c.onAlarmMessage(nil, msg)
+}
+
+func (c *Client) applyCerboDeviceMessage(msg mqtt.Message, parts []string, generation, session uint64) {
+	c.gatewayMu.RLock()
+	if c.gatewayMode || generation != c.pushGenerationNow() || session != c.mqttSession.Load() {
+		c.gatewayMu.RUnlock()
 		return
 	}
 	c.stateMu.Lock()
 	changed := c.handleCerboDevice(msg.Topic(), msg.Payload())
+	c.updateWaterModeObservation(parts, changed, msg.Retained())
+	changedPath := strings.Join(parts[2:], "/")
+	if len(msg.Payload()) == 0 && len(parts) == 4 {
+		changedPath += "/Connected"
+	}
+	samples := NativePushSamples(c.cerboLeaves, CerboOptions{PumpInstance: c.pumpInstance, ValveInstance: c.valveInstance, EVChargerInstance: c.evchargerInstance}, changedPath)
+	// Rejected numeric strings/bools are not fresh copies of the cached reading.
+	if !changed {
+		for i := range samples {
+			samples[i].Value = nil
+		}
+	}
 	c.stateMu.Unlock()
+	c.observePush("mqtt", generation, push.Observation{Samples: pushSamples(samples), Retained: msg.Retained()})
+	c.gatewayMu.RUnlock()
 	if changed {
 		c.lastStateMu.Lock()
 		c.lastStateTime = time.Now()
@@ -628,28 +763,59 @@ func (c *Client) onCerboLiveMessage(_ mqtt.Client, msg mqtt.Message) {
 		c.triggerHandler()
 	}
 }
+
+// updateWaterModeObservation requires stateMu and the active source guard.
+func (c *Client) updateWaterModeObservation(parts []string, changed, retained bool) {
+	if len(parts) != 5 || parts[2] != "pump" || parts[4] != "Mode" {
+		return
+	}
+	for key, instance := range map[string]int{"pump_mode": c.pumpInstance, "water_valve_mode": c.valveInstance} {
+		if parts[3] != strconv.Itoa(instance) {
+			continue
+		}
+		if c.waterModeObserved == nil {
+			c.waterModeObserved = map[string]time.Time{}
+		}
+		delete(c.waterModeObserved, key)
+		if changed && !retained && c.state.TelemetryAvailable[key] {
+			c.waterModeObserved[key] = time.Now()
+		}
+	}
+}
+
 func (c *Client) onPortalMessage(_ mqtt.Client, msg mqtt.Message) {
+	c.applyPortalMessage(msg, c.pushGenerationNow(), c.mqttSession.Load())
+}
+func (c *Client) bindPortalCallback(session uint64) mqtt.MessageHandler {
+	return func(_ mqtt.Client, msg mqtt.Message) {
+		c.applyPortalMessage(msg, c.pushGenerationNow(), session)
+	}
+}
+func (c *Client) applyPortalMessage(msg mqtt.Message, generation, session uint64) {
 	portal := strings.TrimSpace(string(msg.Payload()))
 	var quoted string
 	if json.Unmarshal(msg.Payload(), &quoted) == nil {
 		portal = quoted
 	}
 	previous := c.PortalID()
-	if previous != "" || !c.acceptPortal(portal) {
+	if previous != "" || !c.acceptPortal(portal, generation, session) {
 		return
 	}
-	go c.refreshPortal(portal)
+	go c.refreshPortal(portal, session)
 }
-func (c *Client) refreshPortal(portal string) {
-	if c.client == nil || !c.client.IsConnectionOpen() {
+func (c *Client) refreshPortal(portal string, session uint64) {
+	if c.mqttSession.Load() != session || c.client == nil || !c.client.IsConnectionOpen() {
 		return
 	}
 	c.subscribeMu.Lock()
 	defer c.subscribeMu.Unlock()
+	if c.mqttSession.Load() != session {
+		return
+	}
 	c.keepaliveMu.Lock()
 	c.keepaliveNeedsRefresh = true
 	c.keepaliveMu.Unlock()
-	if err := c.subscribeNativeTopics(portal); err != nil {
+	if err := c.subscribeNativeTopics(portal, session); err != nil {
 		log.Printf("Cerbo subscribe: %v", err)
 		return
 	}
@@ -660,12 +826,13 @@ func nativeFilters(portal string) []string {
 	for _, kind := range []string{"system", "grid", "battery", "solarcharger", "pvinverter", "vebus", "acload", "tank", "pump", "ev", "evcharger", "platform"} {
 		out = append(out, fmt.Sprintf("N/%s/%s/+/#", portal, kind))
 	}
+	out = append(out, fmt.Sprintf("N/%s/settings/+/Settings/CGwacs/Hub4Mode", portal), fmt.Sprintf("N/%s/settings/+/Settings/CGwacs/BatteryLife/State", portal))
 	out = append(out, fmt.Sprintf("N/%s/+/Alarms/#", portal), fmt.Sprintf("N/%s/heartbeat", portal), fmt.Sprintf("N/%s/keepalive", portal))
 	return out
 }
-func (c *Client) subscribeNativeTopics(portal string) error {
+func (c *Client) subscribeNativeTopics(portal string, session uint64) error {
 	for _, filter := range nativeFilters(portal) {
-		if token := c.client.Subscribe(filter, 0, c.onCerboLiveMessage); token.Wait() && token.Error() != nil {
+		if token := c.client.Subscribe(filter, 0, c.bindPushCallback(session, true)); token.Wait() && token.Error() != nil {
 			return fmt.Errorf("subscribe %s: %w", filter, token.Error())
 		}
 	}
@@ -714,7 +881,9 @@ func (c *Client) startKeepalive() {
 			case <-stop:
 				return
 			case <-ticker.C:
+				c.refreshControllerFreshness(time.Now())
 				c.publishKeepalive(true)
+				c.refreshWaterModes()
 			}
 		}
 	}()
@@ -730,11 +899,14 @@ func (c *Client) stopKeepalive() {
 func (c *Client) PortalID() string { c.stateMu.RLock(); defer c.stateMu.RUnlock(); return c.portalID }
 
 // invalidateCerbo makes a connection loss visible immediately, including legacy
-// physical readings that arrived before direct telemetry. Controller state stays.
+// physical readings that arrived before direct telemetry, and controller flags.
 func (c *Client) invalidateCerbo() {
+	c.resetMQTTPush(false)
 	c.stateMu.Lock()
 	c.initCerboMaps()
 	c.cerboLeaves = nil
+	c.nativeLastSeen = time.Time{}
+	ApplyControllerSnapshot(c.state, nil)
 	for _, key := range directFields {
 		clearStateField(c.state, key)
 		c.state.TelemetryAvailable[key] = false

@@ -1,23 +1,32 @@
 package gateway
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+
+	"github.com/victron-venus/inverter-dashboard-go/internal/state"
+)
 
 // Snapshot is the curated Cerbo leaf map returned by GET /v1/snapshot.
 // Keys are "<instance>/<DBusPath>" (e.g. "0/Ac/Grid/L1/Power").
 type Snapshot struct {
-	Grid         map[string]json.RawMessage `json:"grid"`
-	System       map[string]json.RawMessage `json:"system"`
-	Vebus        map[string]json.RawMessage `json:"vebus"`
-	Battery      map[string]json.RawMessage `json:"battery"`
-	Solarcharger map[string]json.RawMessage `json:"solarcharger"`
-	Pvinverter   map[string]json.RawMessage `json:"pvinverter"`
-	Tank         map[string]json.RawMessage `json:"tank"`
-	Pump         map[string]json.RawMessage `json:"pump"`
-	EV           map[string]json.RawMessage `json:"ev"`
-	EVCharger    map[string]json.RawMessage `json:"evcharger"`
-	ACLoad       map[string]json.RawMessage `json:"acload"`
-	Platform     map[string]json.RawMessage `json:"platform"`
-	Settings     map[string]json.RawMessage `json:"settings"`
+	Capabilities    map[string]bool            `json:"capabilities"`
+	InverterPresent bool                       `json:"-"`
+	Inverter        map[string]interface{}     `json:"inverter"`
+	Grid            map[string]json.RawMessage `json:"grid"`
+	System          map[string]json.RawMessage `json:"system"`
+	Vebus           map[string]json.RawMessage `json:"vebus"`
+	Battery         map[string]json.RawMessage `json:"battery"`
+	Solarcharger    map[string]json.RawMessage `json:"solarcharger"`
+	Pvinverter      map[string]json.RawMessage `json:"pvinverter"`
+	Tank            map[string]json.RawMessage `json:"tank"`
+	Pump            map[string]json.RawMessage `json:"pump"`
+	EV              map[string]json.RawMessage `json:"ev"`
+	EVCharger       map[string]json.RawMessage `json:"evcharger"`
+	ACLoad          map[string]json.RawMessage `json:"acload"`
+	Platform        map[string]json.RawMessage `json:"platform"`
+	Settings        map[string]json.RawMessage `json:"settings"`
 }
 
 // leafMap is a decoded service map with flexible JSON values.
@@ -30,8 +39,19 @@ func decodeLeaves(raw map[string]json.RawMessage) leafMap {
 			out[k] = nil
 			continue
 		}
+		if !json.Valid(v) {
+			continue
+		}
+		decoder := json.NewDecoder(bytes.NewReader(v))
+		_, _, _, platformLeaf := state.ParsePlatformNotificationKey(k)
+		_, _, alarmLeaf := nativeAlarmPath(k)
+		if platformLeaf || alarmLeaf {
+			// Native enums, flags and dates require exact numeric text. Keep
+			// ordinary telemetry in the float64 form expected by its mappers.
+			decoder.UseNumber()
+		}
 		var val any
-		if err := json.Unmarshal(v, &val); err != nil {
+		if err := decoder.Decode(&val); err != nil {
 			continue
 		}
 		out[k] = val
@@ -61,4 +81,30 @@ type snapshotLeaves struct {
 	Grid                                                  leafMap
 	System, Vebus, Battery, Solarcharger, Pvinverter      leafMap
 	Tank, Pump, EV, EVCharger, ACLoad, Platform, Settings leafMap
+}
+
+// UnmarshalJSON distinguishes older gateways from an explicit controller clear.
+func (s *Snapshot) UnmarshalJSON(data []byte) error {
+	type snapshotAlias Snapshot
+	var decoded snapshotAlias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if fields == nil {
+		return fmt.Errorf("snapshot must be a JSON object")
+	}
+	_, decoded.InverterPresent = fields["inverter"]
+	if decoded.InverterPresent {
+		var err error
+		decoded.Inverter, err = state.DecodeControllerState(fields["inverter"])
+		if err != nil {
+			return err
+		}
+	}
+	*s = Snapshot(decoded)
+	return nil
 }

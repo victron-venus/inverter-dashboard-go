@@ -1,14 +1,51 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"testing"
+	"time"
 )
+
+func TestHAPollIntervalYAMLAlwaysCreatesUsableTicker(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"0", 12 * time.Second},
+		{"-1", 12 * time.Second},
+		{".nan", 12 * time.Second},
+		{".inf", 12 * time.Second},
+		{"-.inf", 12 * time.Second},
+		{"1e100", 12 * time.Second},
+		{"9223372036.854776", 12 * time.Second},
+		{"1e-12", 12 * time.Second},
+		{"0.25", 250 * time.Millisecond},
+		{"12", 12 * time.Second},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			data := fmt.Sprintf("homeassistant:\n  url: https://ha.example.net\n  poll_interval_seconds: %s\n", tc.value)
+			if err := os.WriteFile("config.yaml", []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load("")
+			if err != nil || cfg.HomeAssistant == nil {
+				t.Fatalf("load Home Assistant config: %v", err)
+			}
+			interval := time.Duration(cfg.HomeAssistant.PollInterval * float64(time.Second))
+			if interval != tc.want {
+				t.Fatalf("poll interval = %v, want %v", interval, tc.want)
+			}
+			ticker := time.NewTicker(interval)
+			ticker.Stop()
+		})
+	}
+}
 
 func TestGetEnvDefault(t *testing.T) {
 	// Test with env set
-	os.Setenv("TEST_KEY", "test_value")
-	defer os.Unsetenv("TEST_KEY")
+	t.Setenv("TEST_KEY", "test_value")
 
 	got := getEnvDefault("TEST_KEY", "default")
 	if got != "test_value" {
@@ -24,8 +61,7 @@ func TestGetEnvDefault(t *testing.T) {
 
 func TestGetEnvIntDefault(t *testing.T) {
 	// Test with env set to valid int
-	os.Setenv("TEST_INT_KEY", "8080")
-	defer os.Unsetenv("TEST_INT_KEY")
+	t.Setenv("TEST_INT_KEY", "8080")
 
 	got := getEnvIntDefault("TEST_INT_KEY", 3000)
 	if got != 8080 {
@@ -39,8 +75,7 @@ func TestGetEnvIntDefault(t *testing.T) {
 	}
 
 	// Test with invalid int - should return default
-	os.Setenv("INVALID_INT_KEY", "not-a-number")
-	defer os.Unsetenv("INVALID_INT_KEY")
+	t.Setenv("INVALID_INT_KEY", "not-a-number")
 
 	got = getEnvIntDefault("INVALID_INT_KEY", 3000)
 	if got != 3000 {
@@ -74,21 +109,16 @@ homeassistant:
   vue_sensors:
     "Garage": "sensor.garage_power"
 `
-	tmpFile := "config_test_tmp.yaml"
+	t.Chdir(t.TempDir())
+	tmpFile := "config.yaml"
 	if err := os.WriteFile(tmpFile, []byte(yamlContent), 0644); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(tmpFile)
 
-	// Override the hardcoded yamlFile path
-	// Since loadConfigYAML uses hardcoded "config.yaml", we need a different approach.
-	// Test the Config struct defaults and env overrides instead.
+	// Explicit YAML settings override environment defaults.
+	t.Setenv("MQTT_HOST", "from-env")
 
-	// Set env vars to test they don't get overridden when YAML doesn't set them
-	os.Setenv("MQTT_HOST", "from-env")
-	defer os.Unsetenv("MQTT_HOST")
-
-	// Test Load using env vars
+	// Load the isolated YAML fixture rather than a developer's local config.
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load() failed: %v", err)
@@ -98,11 +128,14 @@ homeassistant:
 	if cfg == nil {
 		t.Fatal("Load() returned nil")
 	}
-	if cfg.MQTT.Host == "" {
-		t.Error("MQTT.Host should not be empty")
+	if cfg.MQTT.Host != "192.168.1.100" {
+		t.Errorf("MQTT.Host = %q, want YAML value", cfg.MQTT.Host)
 	}
-	if cfg.Web.Port == 0 {
-		t.Error("Web.Port should not be 0")
+	if cfg.Web.Port != 9090 {
+		t.Errorf("Web.Port = %d, want 9090", cfg.Web.Port)
+	}
+	if cfg.HomeAssistant == nil || cfg.HomeAssistant.URL != "http://ha.local:8123" {
+		t.Fatalf("Home Assistant YAML config was not loaded: %+v", cfg.HomeAssistant)
 	}
 }
 
@@ -173,7 +206,6 @@ func TestConvertMapToBooleanEntitySlice(t *testing.T) {
 		}
 	}
 }
-
 
 func TestGatewayConfigFromEnv(t *testing.T) {
 	t.Setenv("GATEWAY_ENABLED", "true")

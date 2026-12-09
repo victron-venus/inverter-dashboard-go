@@ -3,15 +3,24 @@ package config
 import (
 	"fmt"
 	"log"
+	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
 // Config holds application configuration matching Python exactly
+type WebPushConfig struct {
+	Enabled          bool
+	DataDir, Subject string
+}
+
 type Config struct {
+	WebPush           WebPushConfig
 	MQTT              MQTTConfig
 	Web               WebConfig
 	GitHub            GitHubConfig
@@ -30,9 +39,9 @@ type CerboConfig struct {
 	TankInstance  int
 	PumpInstance  int
 	ValveInstance int
-	// EV instance for vehicle topics (N/<portal>/ev/<instance>/...)
+	// EV instance for vehicle topics; -1 discovers automatically, zero is valid.
 	EVInstance int
-	// EVCharger instance for charger topics (N/<portal>/evcharger/<instance>/...)
+	// EVCharger instance for wallbox topics; -1 discovers automatically.
 	EVChargerInstance int
 }
 
@@ -42,7 +51,7 @@ type MQTTConfig struct {
 	Port int
 }
 
-// GatewayConfig selects HTTPS inverter-gateway (Cloudflare Access + bearer).
+// GatewayConfig selects HTTPS inverter-gateway (bearer and optional Cloudflare Access).
 // Used when MQTT is unset (IGW-only) or as failover when MQTT is configured
 // but unreachable (dual-path; see ChooseStartupSource).
 type GatewayConfig struct {
@@ -67,10 +76,11 @@ type GitHubConfig struct {
 }
 
 type EntityConfig struct {
-	Key    string `yaml:"key"`
-	Entity string `yaml:"entity"`
-	Label  string `yaml:"label"`
-	Order  int    `yaml:"order"`
+	Key     string `yaml:"key"`
+	Entity  string `yaml:"entity"`
+	Label   string `yaml:"label"`
+	Order   int    `yaml:"order"`
+	Enabled *bool  `yaml:"enabled"`
 }
 
 type BooleanEntityConfig struct {
@@ -120,7 +130,13 @@ func defaultLabel(key string) string {
 // convertMapToEntitySlice converts a map[string]interface{} from YAML to []EntityConfig
 func convertMapToEntitySlice(input map[string]interface{}) []EntityConfig {
 	var result []EntityConfig
-	for key, value := range input {
+	keys := make([]string, 0, len(input))
+	for key := range input {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := input[key]
 		btn := EntityConfig{
 			Key:   key,
 			Order: 0,
@@ -152,6 +168,9 @@ func convertMapToEntitySlice(input map[string]interface{}) []EntityConfig {
 			}
 
 		case map[string]interface{}:
+			if enabled, ok := v["enabled"].(bool); ok && !enabled {
+				continue
+			}
 			if entityID, ok := v["entity"].(string); ok {
 				btn.Entity = entityID
 			}
@@ -168,6 +187,10 @@ func convertMapToEntitySlice(input map[string]interface{}) []EntityConfig {
 				btn.Order = int(order)
 			}
 		}
+		btn.Entity = strings.TrimSpace(btn.Entity)
+		if btn.Entity == "" || strings.TrimSpace(key) == "" {
+			continue
+		}
 
 		if btn.Label == "" {
 			btn.Label = defaultLabel(key)
@@ -176,6 +199,34 @@ func convertMapToEntitySlice(input map[string]interface{}) []EntityConfig {
 		result = append(result, btn)
 	}
 	return result
+}
+
+// YAML mappings retain declaration order; a Go map would shuffle equal-ranked buttons.
+func switchEntitiesFromYAML(node yaml.Node) ([]EntityConfig, error) {
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		return switchEntitiesFromYAML(*node.Alias)
+	}
+	if node.Kind == 0 || (node.Kind == yaml.ScalarNode && node.Tag == "!!null") {
+		return nil, nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("switch_entities must be a mapping")
+	}
+	// Keep the usual YAML map validation, aliases and merge-key semantics.
+	var values map[string]interface{}
+	if err := node.Decode(&values); err != nil {
+		return nil, fmt.Errorf("invalid switch entities: %w", err)
+	}
+	var result []EntityConfig
+	for i := 0; i < len(node.Content); i += 2 {
+		key := node.Content[i].Value
+		if value, ok := values[key]; ok {
+			result = append(result, convertMapToEntitySlice(map[string]interface{}{key: value})...)
+			delete(values, key)
+		}
+	}
+	result = append(result, convertMapToEntitySlice(values)...)
+	return result, nil
 }
 
 // HomeAssistantConfig from config.yaml
@@ -219,6 +270,7 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	cfg := &Config{
+		WebPush: WebPushConfig{Enabled: envBool("WEB_PUSH_ENABLED", false), DataDir: getEnvDefault("WEB_PUSH_DATA_DIR", ""), Subject: getEnvDefault("WEB_PUSH_SUBJECT", "https://github.com/victron-venus/inverter-dashboard-go")},
 		MQTT: MQTTConfig{
 			Host: getEnvDefault("MQTT_HOST", mqttHostDefault),
 			Port: getEnvIntDefault("MQTT_PORT", mqttPortDefault),
@@ -244,8 +296,8 @@ func Load(configPath string) (*Config, error) {
 			TankInstance:      getEnvIntDefault("WATER_TANK_INSTANCE", 21),
 			PumpInstance:      getEnvIntDefault("WATER_PUMP_INSTANCE", 1),
 			ValveInstance:     getEnvIntDefault("WATER_VALVE_INSTANCE", 2),
-			EVInstance:        getEnvIntDefault("EV_INSTANCE", 22),
-			EVChargerInstance: getEnvIntDefault("EVCHARGER_INSTANCE", 40),
+			EVInstance:        getEnvIntDefault("EV_INSTANCE", -1),
+			EVChargerInstance: getEnvIntDefault("EVCHARGER_INSTANCE", -1),
 		},
 		DashboardSecret:   getEnvDefault("DASHBOARD_SECRET", ""),
 		SelfUpdateEnabled: getEnvDefault("SELF_UPDATE_ENABLED", "") == "true",
@@ -307,7 +359,7 @@ func loadConfigYAML(cfg *Config) error {
 			DirectControls      *bool                  `yaml:"direct_controls"`
 			PollIntervalSeconds float64                `yaml:"poll_interval_seconds"`
 			BooleanEntities     map[string]interface{} `yaml:"boolean_entities"`
-			SwitchEntities      map[string]interface{} `yaml:"switch_entities"`
+			SwitchEntities      yaml.Node              `yaml:"switch_entities"`
 			ApplianceEntities   map[string]string      `yaml:"appliance_entities"`
 			VueSensors          map[string]string      `yaml:"vue_sensors"`
 			FilteredEntities    *struct {
@@ -337,22 +389,25 @@ func loadConfigYAML(cfg *Config) error {
 	}
 
 	if top.Gateway != nil {
-		if top.Gateway.Enabled != nil {
+		// Explicit gateway environment values take precedence over mounted YAML.
+		// In particular, empty Access values disable old Cloudflare credentials
+		// when switching the deployment to the native bearer-only HTTPS endpoint.
+		if _, set := os.LookupEnv("GATEWAY_ENABLED"); !set && top.Gateway.Enabled != nil {
 			cfg.Gateway.Enabled = *top.Gateway.Enabled
 		}
-		if top.Gateway.URL != "" {
+		if _, set := os.LookupEnv("GATEWAY_URL"); !set && top.Gateway.URL != "" {
 			cfg.Gateway.URL = top.Gateway.URL
 		}
-		if top.Gateway.AccessClientID != "" {
+		if _, set := os.LookupEnv("GATEWAY_ACCESS_CLIENT_ID"); !set && top.Gateway.AccessClientID != "" {
 			cfg.Gateway.AccessClientID = top.Gateway.AccessClientID
 		}
-		if top.Gateway.AccessClientSecret != "" {
+		if _, set := os.LookupEnv("GATEWAY_ACCESS_CLIENT_SECRET"); !set && top.Gateway.AccessClientSecret != "" {
 			cfg.Gateway.AccessClientSecret = top.Gateway.AccessClientSecret
 		}
-		if top.Gateway.APIToken != "" {
+		if _, set := os.LookupEnv("GATEWAY_API_TOKEN"); !set && top.Gateway.APIToken != "" {
 			cfg.Gateway.APIToken = top.Gateway.APIToken
 		}
-		if top.Gateway.PollIntervalSec > 0 {
+		if _, set := os.LookupEnv("GATEWAY_POLL_INTERVAL_SECONDS"); !set && top.Gateway.PollIntervalSec > 0 {
 			cfg.Gateway.PollIntervalSec = top.Gateway.PollIntervalSec
 		}
 	}
@@ -388,6 +443,10 @@ func loadConfigYAML(cfg *Config) error {
 	}
 
 	if top.HomeAssistant != nil {
+		switchEntities, err := switchEntitiesFromYAML(top.HomeAssistant.SwitchEntities)
+		if err != nil {
+			return err
+		}
 		// Default DirectControls to true (Python behavior), unless explicitly set to false
 		directControls := true
 		if top.HomeAssistant.DirectControls != nil {
@@ -399,7 +458,7 @@ func loadConfigYAML(cfg *Config) error {
 			DirectControls:    directControls,
 			PollInterval:      pollOrDefault(top.HomeAssistant.PollIntervalSeconds),
 			BooleanEntities:   convertMapToBooleanEntitySlice(top.HomeAssistant.BooleanEntities),
-			SwitchEntities:    convertMapToEntitySlice(top.HomeAssistant.SwitchEntities),
+			SwitchEntities:    switchEntities,
 			ApplianceEntities: top.HomeAssistant.ApplianceEntities,
 			VueSensors:        top.HomeAssistant.VueSensors,
 		}
@@ -419,10 +478,12 @@ func loadConfigYAML(cfg *Config) error {
 	return nil
 }
 
-// pollOrDefault guards against a zero/absent poll interval: haPoller would
-// panic in time.NewTicker and crash the whole process.
+// pollOrDefault requires a positive, representable duration. YAML also accepts
+// NaN and infinity, and positive seconds can underflow or overflow nanoseconds.
+// Reject them before conversion can panic or stall haPoller.
 func pollOrDefault(v float64) float64 {
-	if v <= 0 {
+	nanoseconds := v * float64(time.Second)
+	if math.IsNaN(nanoseconds) || nanoseconds < 1 || nanoseconds >= float64(math.MaxInt64) {
 		return 12.0 // matches the Python dashboard default
 	}
 	return v
@@ -462,9 +523,10 @@ func (c *Config) GatewayConfigured() bool {
 	if c == nil || !c.Gateway.Enabled {
 		return false
 	}
-	return strings.TrimSpace(c.Gateway.URL) != "" &&
-		strings.TrimSpace(c.Gateway.AccessClientID) != "" &&
-		strings.TrimSpace(c.Gateway.AccessClientSecret) != ""
+	hasID := strings.TrimSpace(c.Gateway.AccessClientID) != ""
+	hasSecret := strings.TrimSpace(c.Gateway.AccessClientSecret) != ""
+	return strings.TrimSpace(c.Gateway.URL) != "" && hasID == hasSecret &&
+		(strings.TrimSpace(c.Gateway.APIToken) != "" || hasID)
 }
 
 // envBool reads a boolean environment variable.

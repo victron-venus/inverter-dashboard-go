@@ -1,6 +1,7 @@
 package mqtt
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/victron-venus/inverter-dashboard-go/internal/push"
 	"github.com/victron-venus/inverter-dashboard-go/internal/state"
 )
 
@@ -20,6 +22,11 @@ type MessageHandler func()
 
 // Client wraps the MQTT client and provides thread-safe state management
 type Client struct {
+	pushMu           sync.Mutex
+	pushService      *push.Service
+	pushGeneration   uint64
+	mqttSession      atomic.Uint64
+	pushSource       string
 	client           mqtt.Client
 	broker           string
 	port             int
@@ -59,6 +66,13 @@ type Client struct {
 	// present to distinguish unavailable measurements from undiscovered data.
 	cerboLeaves           map[string]map[string]interface{}
 	cerboOwned            map[string]bool
+	controllerLastSeen    time.Time
+	controllerLiveAt      time.Time
+	waterModeObserved     map[string]time.Time
+	overrideReceipt       uint64
+	controllerESSMode     *state.ESSMode
+	controllerESSObserved *float64
+	nativeLastSeen        time.Time
 	cameraTopic           string
 	keepaliveStop         chan struct{}
 	keepaliveMu           sync.Mutex
@@ -98,8 +112,10 @@ func NewClient(broker string, port int) *Client {
 			Console:          make([]string, 0),
 			CarSOC:           0,
 		},
-		consoleLines:    make([]string, 0),
-		maxConsoleLines: 50,
+		consoleLines:      make([]string, 0),
+		maxConsoleLines:   50,
+		evInstance:        -1,
+		evchargerInstance: -1,
 	}
 
 	// Clean sessions lose subscriptions on reconnect. Subscribe runs outside
@@ -112,6 +128,7 @@ func NewClient(broker string, port int) *Client {
 		}
 	})
 	opts.SetConnectionLostHandler(func(_ mqtt.Client, err error) {
+		client.advanceMQTTSession()
 		log.Printf("MQTT connection lost: %v", err)
 		client.stopKeepalive()
 		client.invalidateCerbo()
@@ -144,7 +161,14 @@ func (c *Client) IsConnected() bool {
 func (c *Client) EnableGatewayMode() {
 	c.gatewayMu.Lock()
 	c.gatewayMode = true
+	c.resetPush("gateway", false)
+	c.resetNativeNotifications(true)
 	c.gatewayMu.Unlock()
+	c.stateMu.Lock()
+	c.nativeLastSeen = time.Time{}
+	c.clearOptionalTelemetry()
+	c.waterModeObserved = nil
+	c.stateMu.Unlock()
 }
 
 // DisableGatewayMode returns the client to Cerbo MQTT health semantics
@@ -152,19 +176,35 @@ func (c *Client) EnableGatewayMode() {
 func (c *Client) DisableGatewayMode() {
 	c.gatewayMu.Lock()
 	c.gatewayMode = false
+	c.resetPush("mqtt", c.client != nil && c.client.IsConnectionOpen())
+	c.resetNativeNotifications(true)
 	c.gatewayConnected = false
 	c.gatewayMu.Unlock()
+	c.stateMu.Lock()
+	c.nativeLastSeen = time.Time{}
+	c.clearOptionalTelemetry()
+	c.waterModeObserved = nil
+	c.stateMu.Unlock()
 }
 
 // SetGatewayConnected updates health for IGW mode.
 func (c *Client) SetGatewayConnected(v bool) {
 	c.gatewayMu.Lock()
 	changed := c.gatewayConnected != v
+	gatewayMode := c.gatewayMode
 	c.gatewayConnected = v
 	c.gatewayMu.Unlock()
 	// Failed gateway polls have no ApplyState call. Push their transport
 	// transition to existing WebSockets while retaining the last snapshot.
 	if changed {
+		if gatewayMode {
+			c.resetPush("gateway", v)
+		}
+		if !v {
+			c.stateMu.Lock()
+			c.clearOptionalTelemetry()
+			c.stateMu.Unlock()
+		}
 		c.triggerHandler()
 	}
 }
@@ -184,7 +224,25 @@ func (c *Client) ApplyState(st *state.State) {
 	if st == nil {
 		return
 	}
+	generation := c.pushGenerationNow()
+	c.observePush("gateway", generation, push.Observation{Notifications: nativePushNotifications(st.Notifications), Samples: pushSamples(st.PushSamples), Complete: true})
+	st.PushSamples = nil
 	c.stateMu.Lock()
+	if st.InverterAvailable != nil {
+		// The gateway owns freshness for its controller envelope.
+		c.controllerLastSeen = time.Time{}
+		c.controllerLiveAt = time.Time{}
+		if *st.InverterAvailable {
+			c.controllerLiveAt = time.Now()
+		}
+	}
+	c.nativeLastSeen = time.Now()
+	c.waterModeObserved = map[string]time.Time{}
+	for _, key := range []string{"pump_mode", "water_valve_mode"} {
+		if st.TelemetryAvailable[key] {
+			c.waterModeObserved[key] = time.Now()
+		}
+	}
 	prev := c.state
 	if prev != nil {
 		if st.Version == "" {
@@ -204,43 +262,43 @@ func (c *Client) ApplyState(st *state.State) {
 		if st.CameraEvent == nil {
 			st.CameraEvent = prev.CameraEvent
 		}
-		if st.SolarForecast == nil {
+		if st.InverterAvailable == nil && st.SolarForecast == nil {
 			st.SolarForecast = prev.SolarForecast
 		}
-		if st.Booleans == nil {
+		if st.InverterAvailable == nil && st.Booleans == nil {
 			st.Booleans = prev.Booleans
 			st.OnlyCharging, st.NoFeed, st.HouseSupport = prev.OnlyCharging, prev.NoFeed, prev.HouseSupport
 			st.ChargeBattery, st.DoNotSupplyCharger = prev.ChargeBattery, prev.DoNotSupplyCharger
 			st.SetLimitToEVCharger, st.MinimizeCharging, st.DryRun = prev.SetLimitToEVCharger, prev.MinimizeCharging, prev.DryRun
 		}
-		if reflect.ValueOf(st.DailyStats).IsZero() {
+		if st.InverterAvailable == nil && reflect.ValueOf(st.DailyStats).IsZero() {
 			st.DailyStats = prev.DailyStats
 		}
-		if reflect.ValueOf(st.ESSMode).IsZero() {
+		if st.InverterAvailable == nil && reflect.ValueOf(st.ESSMode).IsZero() && !st.NativeESSObserved && !st.TelemetryAvailable["ess_mode"] {
 			st.ESSMode = prev.ESSMode
 		}
-		if st.UIConfig == nil {
+		if st.InverterAvailable == nil && st.UIConfig == nil {
 			st.UIConfig = prev.UIConfig
 		}
-		if st.DVCCLimits == nil {
+		if st.InverterAvailable == nil && st.DVCCLimits == nil {
 			st.DVCCLimits = prev.DVCCLimits
 		}
-		if st.Limits == nil {
+		if st.InverterAvailable == nil && st.Limits == nil {
 			st.Limits = prev.Limits
 		}
-		if st.Perf == nil {
+		if st.InverterAvailable == nil && st.Perf == nil {
 			st.Perf = prev.Perf
 		}
-		if st.LoopInterval == 0 {
+		if st.InverterAvailable == nil && st.LoopInterval == 0 {
 			st.LoopInterval = prev.LoopInterval
 		}
-		if st.GridControlValid == nil {
+		if st.InverterAvailable == nil && st.GridControlValid == nil {
 			st.GridControlValid, st.GridControlReason = prev.GridControlValid, prev.GridControlReason
 			st.GridLossState, st.GridLossHoldSeconds = prev.GridLossState, prev.GridLossHoldSeconds
 			st.GridLossElapsed, st.GridLossRemaining = prev.GridLossElapsed, prev.GridLossRemaining
 			st.GridLossZeroApplied = prev.GridLossZeroApplied
 		}
-		if st.Features == nil {
+		if st.InverterAvailable == nil && st.Features == nil {
 			st.Features = prev.Features
 		}
 	}
@@ -259,9 +317,17 @@ func (c *Client) LastStateTime() time.Time {
 	return c.lastStateTime
 }
 func (c *Client) GetState() *state.State {
-	c.stateMu.RLock()
-	defer c.stateMu.RUnlock()
-	return c.state.Clone()
+	ready := c.CanSelectESSMode()
+	overrideReady := c.CanControllerCommand("setpoint_override", nil)
+	tariffReady := c.CanControllerCommand("electricity_tariff", nil)
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	c.expireOptionalTelemetry(time.Now())
+	out := c.state.Clone()
+	out.ESSModeControlsAvailable = ready
+	out.SetpointOverrideControlsAvailable = overrideReady
+	out.ElectricityTariffControlsAvailable = tariffReady
+	return out
 }
 
 // GetCmdBufferStats returns command buffer statistics
@@ -381,6 +447,8 @@ func (c *Client) Subscribe() error {
 	if portal := c.PortalID(); portal != "" && !validPortal(portal) {
 		return fmt.Errorf("invalid Cerbo portal id")
 	}
+	session := c.advanceMQTTSession()
+	c.resetMQTTPush(true)
 	// A clean MQTT session needs a fresh device inventory. Old retained daemon
 	// values cannot resurrect readings that the previous Cerbo session owned.
 	c.stateMu.Lock()
@@ -391,8 +459,8 @@ func (c *Client) Subscribe() error {
 		topic   string
 		handler mqtt.MessageHandler
 	}{
-		{"inverter/state", c.onStateMessage}, {"inverter/console", c.onConsoleMessage},
-		{"inverter/notifications", c.onNotificationMessage}, {"inverter/portal", c.onPortalMessage},
+		{"inverter/state", c.bindControllerCallback(session, false)}, {"inverter/setpoint_override", c.bindControllerCallback(session, true)}, {"inverter/console", c.onConsoleMessage},
+		{"inverter/notifications", c.bindPushCallback(session, false)}, {"inverter/portal", c.bindPortalCallback(session)},
 	} {
 		if token := c.client.Subscribe(sub.topic, 0, sub.handler); token.Wait() && token.Error() != nil {
 			log.Printf("Optional controller subscription %s failed: %v", sub.topic, token.Error())
@@ -402,7 +470,7 @@ func (c *Client) Subscribe() error {
 	if portal == "" {
 		portal = "+"
 	}
-	if err := c.subscribeNativeTopics(portal); err != nil {
+	if err := c.subscribeNativeTopics(portal, session); err != nil {
 		return err
 	}
 	if c.cameraTopic != "" {
@@ -423,64 +491,102 @@ func (c *Client) onPvInverterMessage(_ mqtt.Client, msg mqtt.Message) {
 	}
 }
 
-func toFloat(v interface{}) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return n, true
-	case int:
-		return float64(n), true
-	case bool:
-		if n {
-			return 1, true
-		}
-		return 0, true
-	default:
-		return 0, false
-	}
-}
-
 func (c *Client) PublishCommand(action string, payload interface{}) error {
+	generation, session := c.pushGenerationNow(), c.mqttSession.Load()
+	if action == "setpoint_override" || action == "electricity_tariff" {
+		return c.publishControllerCommand(action, payload)
+	}
+	if action == "set_ess_mode" {
+		if err := c.validateESSCommand(payload); err != nil {
+			return err
+		}
+	}
 	c.gatewayMu.RLock()
+	if generation != c.pushGenerationNow() || session != c.mqttSession.Load() {
+		c.gatewayMu.RUnlock()
+		return fmt.Errorf("command source changed")
+	}
 	fn := c.gatewayPublish
-	c.gatewayMu.RUnlock()
 	if fn != nil {
+		c.gatewayMu.RUnlock()
 		return fn(action, payload)
 	}
+
+	c.gatewayMu.RUnlock()
 
 	// Banner ack/silence against Cerbo MQTT when not on IGW.
 	if action == "acknowledge_all_notifications" || action == "silence_alarm" ||
 		action == "dismiss_banner" || action == "acknowledge_victron_banner" {
-		return c.publishCerboAlarmCommand(action)
+		return c.publishCerboAlarmCommand(action, generation, session)
 	}
 
 	topic := fmt.Sprintf("inverter/cmd/%s", action)
-	var message []byte
-	var err error
-	if payload != nil {
-		message, err = json.Marshal(payload)
-		if err != nil {
-			return fmt.Errorf("failed to marshal command payload: %w", err)
-		}
-	} else {
-		message = []byte("{}")
+	message, err := encodeMQTTCommandPayload(payload)
+	if err != nil {
+		return err
 	}
-	if c.client == nil || !c.client.IsConnectionOpen() {
-		return fmt.Errorf("mqtt not connected")
+	c.gatewayMu.RLock()
+	if generation != c.pushGenerationNow() || session != c.mqttSession.Load() || c.gatewayMode || c.client == nil || !c.client.IsConnectionOpen() {
+		c.gatewayMu.RUnlock()
+		return fmt.Errorf("mqtt source unavailable")
 	}
-	if token := c.client.Publish(topic, 0, false, message); token.Wait() && token.Error() != nil {
-		return fmt.Errorf("failed to publish command: %w", token.Error())
+	c.stateMu.RLock()
+	ready := c.commandTelemetryReady(action)
+	if !ready {
+		c.stateMu.RUnlock()
+		c.gatewayMu.RUnlock()
+		return fmt.Errorf("wait for current controller telemetry")
 	}
+	token := c.client.Publish(topic, 0, false, message)
+	c.stateMu.RUnlock()
+	c.gatewayMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.awaitPublish(ctx, token, generation, session); err != nil {
+		return err
+	}
+
 	log.Printf("Published command to %s", topic)
 	return nil
 }
 
+// commandTelemetryReady requires stateMu to be held while selecting readiness.
+func (c *Client) commandTelemetryReady(action string) bool {
+	ready := true
+	if action == "set_ess_mode" {
+		ready = state.ESSSelectionReady(c.state, time.Now())
+	}
+	if genericControllerAction(action) {
+		ready = c.controllerControlReady(time.Now())
+	}
+	return ready
+}
+
+func encodeMQTTCommandPayload(payload interface{}) ([]byte, error) {
+	if payload == nil {
+		return []byte("{}"), nil
+	}
+	message, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal command payload: %w", err)
+	}
+	return message, nil
+}
+
 // publishCerboAlarmCommand writes Venus-platform AcknowledgeAll or vebus SilenceAlarm.
-func (c *Client) publishCerboAlarmCommand(action string) error {
+func (c *Client) publishCerboAlarmCommand(action string, generation, session uint64) error {
+	c.gatewayMu.RLock()
+	if c.gatewayMode || generation != c.pushGenerationNow() || session != c.mqttSession.Load() {
+		c.gatewayMu.RUnlock()
+		return fmt.Errorf("alarm source changed")
+	}
 	portal := c.PortalID()
-	if portal == "" {
+	if !validPortal(portal) {
+		c.gatewayMu.RUnlock()
 		return fmt.Errorf("cerbo portal id required for %s", action)
 	}
 	if c.client == nil || !c.client.IsConnectionOpen() {
+		c.gatewayMu.RUnlock()
 		return fmt.Errorf("mqtt not connected")
 	}
 	var topic, body string
@@ -492,8 +598,12 @@ func (c *Client) publishCerboAlarmCommand(action string) error {
 		topic = fmt.Sprintf("W/%s/platform/0/Notifications/AcknowledgeAll", portal)
 		body = `{"value":1}`
 	}
-	if token := c.client.Publish(topic, 0, false, body); token.Wait() && token.Error() != nil {
-		return fmt.Errorf("failed to publish %s: %w", action, token.Error())
+	token := c.client.Publish(topic, 0, false, body)
+	c.gatewayMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.awaitPublish(ctx, token, generation, session); err != nil {
+		return err
 	}
 	log.Printf("Published Cerbo command %s to %s", action, topic)
 	return nil
@@ -502,6 +612,9 @@ func (c *Client) publishCerboAlarmCommand(action string) error {
 // PublishCommandAsync publishes a command asynchronously via the command buffer.
 // Returns immediately; the command will be sent when the broker is available.
 func (c *Client) PublishCommandAsync(action string, payload interface{}) error {
+	if action == "set_ess_mode" || action == "setpoint_override" || action == "electricity_tariff" {
+		return c.PublishCommand(action, payload)
+	}
 	if c.cmdBuffer == nil {
 		return fmt.Errorf("command buffer not initialized")
 	}
@@ -509,6 +622,8 @@ func (c *Client) PublishCommandAsync(action string, payload interface{}) error {
 }
 
 func (c *Client) Disconnect() {
+	c.advanceMQTTSession()
+	c.resetMQTTPush(false)
 	c.stopKeepalive()
 
 	// Stop command buffer worker
@@ -523,28 +638,8 @@ func (c *Client) Disconnect() {
 	}
 }
 
-func (c *Client) onStateMessage(client mqtt.Client, msg mqtt.Message) {
-	var data map[string]interface{}
-	if err := json.Unmarshal(msg.Payload(), &data); err != nil {
-		log.Printf("Failed to unmarshal state message: %v", err)
-		return
-	}
-
-	c.lastStateMu.Lock()
-	c.lastStateTime = time.Now()
-	c.lastStateMu.Unlock()
-
-	c.stateMu.Lock()
-	c.mergeDaemonState(data)
-	st := c.state.Clone()
-	c.stateMu.Unlock()
-
-	// Log values
-	log.Printf("State update - solar: %.2fW, grid: %.2fW, battery: %.2f%%, cons: %.2fW",
-		st.SolarTotal, st.GT, st.BatterySOC, st.TT)
-
-	// Trigger handler asynchronously (matches Python's asyncio pattern)
-	c.triggerHandler()
+func (c *Client) onStateMessage(_ mqtt.Client, msg mqtt.Message) {
+	c.applyControllerMessage(msg, c.mqttSession.Load(), c.pushGenerationNow(), false)
 }
 func (c *Client) onConsoleMessage(client mqtt.Client, msg mqtt.Message) {
 	line := string(msg.Payload())
