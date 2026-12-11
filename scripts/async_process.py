@@ -256,14 +256,13 @@ def _write_supervisor_config(
         selector.register(stream_fd, selectors.EVENT_WRITE)
         offset = 0
         cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
+        caller_deadline_wins = deadline is not None and deadline <= cleanup_deadline
         while offset < len(frame):
-            active_deadline = (
-                min(deadline, cleanup_deadline) if deadline is not None else cleanup_deadline
-            )
-            remaining = active_deadline - time.monotonic()
+            now = time.monotonic()
+            active_deadline = deadline if caller_deadline_wins else cleanup_deadline
+            remaining = active_deadline - now
             if remaining <= 0 or not selector.select(remaining):
-                if deadline is not None and deadline <= cleanup_deadline \
-                        and time.monotonic() >= deadline:
+                if caller_deadline_wins:
                     raise ProcessTimeout(timeout or 0, b"", b"")
                 raise ProcessCleanupError("Release helper supervisor did not accept command metadata")
             try:
@@ -358,8 +357,8 @@ def _launch_supervised_process(
             pass_fds=(config_read, status_write, control_read),
             start_new_session=True,
         )
-        # Start the caller's one deadline immediately after Popen succeeds. It
-        # includes config transfer and the supervised command, not just waiting.
+        # The caller deadline begins as soon as the wrapper is created and
+        # covers config transfer, selector setup, and the supervised command.
         deadline = time.monotonic() + timeout if timeout is not None else None
         os.close(config_read)
         config_read = -1
@@ -396,9 +395,32 @@ def _kill_live_owned_leader(
         return
     try:
         process.kill()
-    except (ProcessLookupError, OSError):
+    except OSError:
         # The caller still performs bounded reap and reports any group failure.
         pass
+
+
+def _live_group_members(pgid: int) -> set[int] | None:
+    """Live members of pgid, or None when the host cannot list them."""
+    try:
+        listing = subprocess.run(
+            ["ps", "-o", "pid=,stat=", "-g", str(pgid)],
+            capture_output=True, text=True, timeout=CLEANUP_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if listing.returncode != 0:
+        return None
+    members = set()
+    for line in listing.stdout.splitlines():
+        fields = line.split()
+        if not fields or not fields[0].isdigit():
+            continue
+        if len(fields) > 1 and fields[1].startswith("Z"):
+            # Zombies hold no execution resources and cannot outlive this leader.
+            continue
+        members.add(int(fields[0]))
+    return members
 
 
 def _kill_owned_process(process: subprocess.Popen[bytes]) -> OSError | None:
@@ -412,8 +434,12 @@ def _kill_owned_process(process: subprocess.Popen[bytes]) -> OSError | None:
         _kill_live_owned_leader(process, leader_exited)
         return None
     except OSError as error:
-        # Failed group signaling is unverified; a PGID-only listing cannot prove
-        # that same-session descendants are absent.
+        # Darwin reports EPERM for a group whose only member is the leader we still
+        # hold unreaped: a group with a signalable member accepts the signal, so an
+        # empty listing here proves the group is already gone. Anything unproven,
+        # including a listing the host refuses, stays a fail-closed error.
+        if leader_exited and _live_group_members(process.pid) == set():
+            return None
         _kill_live_owned_leader(process, leader_exited)
         return error
     return None
