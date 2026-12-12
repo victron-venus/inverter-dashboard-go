@@ -57,7 +57,7 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "edba69c6d76e8b5b6fd74f495d30651faf58e83a",
+    "toolkit_revision": "11c05223873311e92eb28c458052b9e0aeb7289f",
     "required_build_receipts": [
       "release-inputs-container.json",
       "release-inputs-linux-amd64.json",
