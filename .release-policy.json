@@ -92,5 +92,8 @@
       "codeql-analysis.yml",
       "trivy-fs.yml"
     ]
+  },
+  "release_concurrency": {
+    "queue": "single"
   }
 }
