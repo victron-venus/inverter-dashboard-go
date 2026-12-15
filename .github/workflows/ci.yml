@@ -181,3 +181,33 @@ jobs:
             -f "$GITHUB_WORKSPACE/.github/compose.integration.override.yml" \
             down -v
     timeout-minutes: 30
+
+  sonar:
+    name: SonarCloud analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Exchanged for a short-lived project token; nothing is stored.
+      id-token: write
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Derive the CI settings from the analysed file
+        # Only .sonarcloud.properties is tracked: automatic analysis reads that
+        # name, and the scanner reads sonar-project.properties. One copy keeps
+        # both readers on the same settings.
+        run: cp .sonarcloud.properties sonar-project.properties
+      - name: Request the ephemeral SonarCloud token
+        id: auth
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2.0
+      - name: Analyze with SonarCloud
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ steps.auth.outputs.sonar-token }}
