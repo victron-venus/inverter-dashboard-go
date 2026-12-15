@@ -8,6 +8,9 @@
     "dependency-review.yml",
     "toolkit-drift.yml"
   ],
+  "validation_oidc_workflows": [
+    "ci.yml"
+  ],
   "artifact_pattern": "release-assets*",
   "local_checks": [
     "go mod download",
