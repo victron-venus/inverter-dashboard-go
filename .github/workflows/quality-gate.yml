@@ -47,7 +47,6 @@ jobs:
     permissions:
       contents: read
       actions: write
-      id-token: write
     needs:
       - scope
       - workflow-contracts
