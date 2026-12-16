@@ -8,9 +8,6 @@
     "dependency-review.yml",
     "toolkit-drift.yml"
   ],
-  "validation_oidc_workflows": [
-    "ci.yml"
-  ],
   "artifact_pattern": "release-assets*",
   "local_checks": [
     "go mod download",
@@ -60,7 +57,7 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "955981c512347726b9bd415de65e5248ce31ccea",
+    "toolkit_revision": "ac435cf0038e3f886abe660ec34c8d769ce0d505",
     "required_build_receipts": [
       "release-inputs-container.json",
       "release-inputs-linux-amd64.json",
@@ -73,9 +70,9 @@
   },
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
-  "toolkit_revision": "edba69c6d76e8b5b6fd74f495d30651faf58e83a",
+  "toolkit_revision": "ac435cf0038e3f886abe660ec34c8d769ce0d505",
   "fuzzing": {
-    "toolkit_ref": "955981c512347726b9bd415de65e5248ce31ccea"
+    "toolkit_ref": "ac435cf0038e3f886abe660ec34c8d769ce0d505"
   },
   "change_scope": {
     "documentation_paths": [
