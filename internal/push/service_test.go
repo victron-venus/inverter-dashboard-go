@@ -223,41 +223,11 @@ func TestServiceAdmissionConcurrentObserveAndStatus(t *testing.T) {
 	var group sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		group.Add(1)
-		go func() {
-			defer group.Done()
-			<-start
-			for j := 0; j < attempts; j++ {
-				service.Observe(observation, at)
-			}
-		}()
+		go observeAdmissionConcurrently(&group, service, observation, at, attempts, start)
 	}
 	for i := 0; i < readers; i++ {
 		group.Add(1)
-		go func() {
-			defer group.Done()
-			<-start
-			for j := 0; j < workers*attempts; j++ {
-				status, _, err := admissionStatus(router)
-				if err != nil {
-					failures <- err
-					return
-				}
-				if !status.Available || status.PublicKey == nil || *status.PublicKey != publicKey {
-					failures <- fmt.Errorf("concurrent queue failure changed service availability")
-					return
-				}
-				got := *status.AdmissionDiagnostics
-				if got.FailureCount == 0 {
-					if got.LastFailureCategory != "" || got.LastFailureAtMS != 0 {
-						failures <- fmt.Errorf("inconsistent empty diagnostic snapshot")
-						return
-					}
-				} else if got.FailureCount > workers*attempts || got.LastFailureCategory != "queue_full" || got.LastFailureAtMS != at.UnixMilli() {
-					failures <- fmt.Errorf("inconsistent failure diagnostic snapshot")
-					return
-				}
-			}
-		}()
+		go readAdmissionStatusConcurrently(&group, router, publicKey, workers*attempts, at, start, failures)
 	}
 	close(start)
 	group.Wait()
@@ -268,4 +238,44 @@ func TestServiceAdmissionConcurrentObserveAndStatus(t *testing.T) {
 	requireAdmissionStatus(t, router, admissionSnapshot{
 		FailureCount: workers * attempts, LastFailureCategory: "queue_full", LastFailureAtMS: at.UnixMilli(),
 	})
+}
+
+func observeAdmissionConcurrently(group *sync.WaitGroup, service *Service, observation Observation, at time.Time, attempts int, start <-chan struct{}) {
+	defer group.Done()
+	<-start
+	for j := 0; j < attempts; j++ {
+		service.Observe(observation, at)
+	}
+}
+
+func readAdmissionStatusConcurrently(group *sync.WaitGroup, router http.Handler, publicKey string, observations int, at time.Time, start <-chan struct{}, failures chan<- error) {
+	defer group.Done()
+	<-start
+	for j := 0; j < observations; j++ {
+		if err := validateConcurrentAdmissionSnapshot(router, publicKey, observations, at); err != nil {
+			failures <- err
+			return
+		}
+	}
+}
+
+func validateConcurrentAdmissionSnapshot(router http.Handler, publicKey string, observations int, at time.Time) error {
+	status, _, err := admissionStatus(router)
+	if err != nil {
+		return err
+	}
+	if !status.Available || status.PublicKey == nil || *status.PublicKey != publicKey {
+		return fmt.Errorf("concurrent queue failure changed service availability")
+	}
+	got := *status.AdmissionDiagnostics
+	if got.FailureCount == 0 {
+		if got.LastFailureCategory != "" || got.LastFailureAtMS != 0 {
+			return fmt.Errorf("inconsistent empty diagnostic snapshot")
+		}
+		return nil
+	}
+	if got.FailureCount > uint64(observations) || got.LastFailureCategory != "queue_full" || got.LastFailureAtMS != at.UnixMilli() {
+		return fmt.Errorf("inconsistent failure diagnostic snapshot")
+	}
+	return nil
 }

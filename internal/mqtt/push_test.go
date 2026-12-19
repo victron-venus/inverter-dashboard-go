@@ -17,14 +17,8 @@ import (
 	"github.com/victron-venus/inverter-dashboard-go/internal/state"
 )
 
-func TestNativePushSamplesUseActualSelectedLeaves(t *testing.T) {
-	all := map[string]map[string]interface{}{
-		"system":  {"0/Dc/Battery/Soc": 19., "0/Dc/Battery/Instance": float64(2), "0/Dc/Battery/Voltage": 48.},
-		"battery": {"1/Soc": 10., "2/Soc": 25.}, "pump": {"1/State": 0., "2/State": 1.},
-		"ev": {"4/Ac/Power": 4000.}, "evcharger": {"5/Ac/Power": 2000., "6/Ac/Power": 5000.},
-		"grid": {"0/Ac/Power": 0.},
-	}
-	opt := CerboOptions{PumpInstance: 1, ValveInstance: 2, EVChargerInstance: 5}
+func assertNativePushSampleSelection(t *testing.T, all map[string]map[string]interface{}, opt CerboOptions) {
+	t.Helper()
 	samples := NativePushSamples(all, opt, "")
 	if len(samples) != 4 {
 		t.Fatal(samples)
@@ -47,27 +41,43 @@ func TestNativePushSamplesUseActualSelectedLeaves(t *testing.T) {
 	if got := NativePushSamples(all, opt, "ev/4/Ac/Power"); len(got) != 0 {
 		t.Fatal("driving power used", got)
 	}
-	delete(all["system"], "0/Dc/Battery/Soc")
-	samples = NativePushSamples(all, opt, "")
-	for _, s := range samples {
+}
+
+func assertNativePushSelectedBatterySOC(t *testing.T, all map[string]map[string]interface{}, opt CerboOptions) {
+	t.Helper()
+	for _, s := range NativePushSamples(all, opt, "") {
 		if s.Kind == "soc" && (s.ID != "battery/2" || s.Value == nil || *s.Value != 25) {
 			t.Fatal("selected native battery ignored", s)
 		}
 	}
-	delete(all["system"], "0/Dc/Battery/Instance")
+}
+
+func nativePushHasSOC(all map[string]map[string]interface{}, opt CerboOptions) bool {
 	for _, s := range NativePushSamples(all, opt, "") {
 		if s.Kind == "soc" {
-			t.Fatal("arbitrary multi-battery fallback")
+			return true
 		}
+	}
+	return false
+}
+
+func TestNativePushSamplesUseActualSelectedLeaves(t *testing.T) {
+	all := map[string]map[string]interface{}{
+		"system":  {"0/Dc/Battery/Soc": 19., "0/Dc/Battery/Instance": float64(2), "0/Dc/Battery/Voltage": 48.},
+		"battery": {"1/Soc": 10., "2/Soc": 25.}, "pump": {"1/State": 0., "2/State": 1.},
+		"ev": {"4/Ac/Power": 4000.}, "evcharger": {"5/Ac/Power": 2000., "6/Ac/Power": 5000.},
+		"grid": {"0/Ac/Power": 0.},
+	}
+	opt := CerboOptions{PumpInstance: 1, ValveInstance: 2, EVChargerInstance: 5}
+	assertNativePushSampleSelection(t, all, opt)
+	delete(all["system"], "0/Dc/Battery/Soc")
+	assertNativePushSelectedBatterySOC(t, all, opt)
+	delete(all["system"], "0/Dc/Battery/Instance")
+	if nativePushHasSOC(all, opt) {
+		t.Fatal("arbitrary multi-battery fallback")
 	}
 	delete(all["battery"], "1/Soc")
-	hasSOC := false
-	for _, s := range NativePushSamples(all, opt, "") {
-		if s.Kind == "soc" {
-			hasSOC = true
-		}
-	}
-	if !hasSOC {
+	if !nativePushHasSOC(all, opt) {
 		t.Fatal("sole battery omitted")
 	}
 }

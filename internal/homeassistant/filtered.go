@@ -95,6 +95,153 @@ func numberBounds(doc EntityState) (float64, float64, bool) {
 // HaFilteredData contract ({sensors[], numbers[], covers[],
 // media_players[], scenes[], weather}) as a JSON-ready map. Missing docs
 // leave their section empty; unavailable numbers are skipped.
+func lookupDoc(docs map[string]*EntityState, id string) *EntityState {
+	if id == "" {
+		return nil
+	}
+	return docs[id]
+}
+
+func buildSensorDisplays(docs map[string]*EntityState, ids []string) []interface{} {
+	out := []interface{}{}
+	for _, id := range ids {
+		doc := lookupDoc(docs, id)
+		if doc == nil {
+			continue
+		}
+		out = append(out, map[string]interface{}{
+			"entity_id": doc.EntityID,
+			"name":      friendlyName(*doc),
+			"state":     doc.State,
+			"unit":      attrString(*doc, "unit_of_measurement"),
+		})
+	}
+	return out
+}
+
+func numberDisplay(doc *EntityState) (map[string]interface{}, bool) {
+	value, ok := attrFloat(*doc, "state")
+	if !ok {
+		// EntityState.State carries the raw value; attributes don't.
+		value, ok = parseFiniteNumber(doc.State)
+	}
+	if !ok || doc.State == "unavailable" || doc.State == "unknown" {
+		return nil, false
+	}
+	minv, maxv, valid := numberBounds(*doc)
+	if !valid {
+		return nil, false
+	}
+	step, _ := attrFloat(*doc, "step")
+	if step == 0 {
+		step = 1
+	}
+	return map[string]interface{}{
+		"entity_id": doc.EntityID,
+		"name":      friendlyName(*doc),
+		"value":     value,
+		"min":       minv,
+		"max":       maxv,
+		"step":      step,
+		"unit":      attrString(*doc, "unit_of_measurement"),
+	}, true
+}
+
+func buildNumberDisplays(docs map[string]*EntityState, ids []string) []interface{} {
+	out := []interface{}{}
+	for _, id := range ids {
+		doc := lookupDoc(docs, id)
+		if doc == nil {
+			continue
+		}
+		if display, ok := numberDisplay(doc); ok {
+			out = append(out, display)
+		}
+	}
+	return out
+}
+
+func buildCoverDisplays(docs map[string]*EntityState, ids []string) []interface{} {
+	out := []interface{}{}
+	for _, id := range ids {
+		doc := lookupDoc(docs, id)
+		if doc == nil {
+			continue
+		}
+		pos, ok := attrFloat(*doc, "current_position")
+		if !ok {
+			if doc.State == "open" {
+				pos = 100
+			} else {
+				pos = 0
+			}
+		}
+		out = append(out, map[string]interface{}{
+			"entity_id": doc.EntityID,
+			"name":      friendlyName(*doc),
+			"position":  int(pos),
+		})
+	}
+	return out
+}
+
+func buildMediaPlayerDisplays(docs map[string]*EntityState, ids []string) []interface{} {
+	out := []interface{}{}
+	for _, id := range ids {
+		doc := lookupDoc(docs, id)
+		if doc == nil {
+			continue
+		}
+		out = append(out, map[string]interface{}{
+			"entity_id": doc.EntityID,
+			"name":      friendlyName(*doc),
+			"state":     doc.State,
+		})
+	}
+	return out
+}
+
+func buildSceneDisplays(docs map[string]*EntityState, ids []string) []interface{} {
+	out := []interface{}{}
+	for _, id := range ids {
+		doc := lookupDoc(docs, id)
+		if doc == nil {
+			continue
+		}
+		out = append(out, map[string]interface{}{
+			"entity_id": doc.EntityID,
+			"name":      friendlyName(*doc),
+		})
+	}
+	return out
+}
+
+func buildWeatherDisplay(docs map[string]*EntityState, id string) interface{} {
+	w := lookupDoc(docs, id)
+	if w == nil {
+		return nil
+	}
+	forecast := interface{}([]interface{}{})
+	if w.Attributes != nil {
+		if fc, ok := w.Attributes["forecast"]; ok {
+			forecast = fc
+		}
+	}
+	temp, _ := attrFloat(*w, "temperature")
+	return map[string]interface{}{
+		"entity_id":   w.EntityID,
+		"name":        friendlyName(*w),
+		"state":       w.State,
+		"temperature": temp,
+		"unit":        attrString(*w, "temperature_unit"),
+		"forecast":    forecast,
+	}
+}
+
+// BuildFilteredDisplays maps fetched entity docs to the shared vue-lib
+// HaFilteredData contract ({sensors[], numbers[], covers[],
+// media_players[], scenes[], weather}) as a JSON-ready map. Missing docs
+// leave their section empty; unavailable numbers are skipped.
 func BuildFilteredDisplays(docs map[string]*EntityState, cfg *FilteredEntityConfig) map[string]interface{} {
 	out := map[string]interface{}{
 		"sensors":       []interface{}{},
@@ -107,119 +254,11 @@ func BuildFilteredDisplays(docs map[string]*EntityState, cfg *FilteredEntityConf
 	if cfg == nil {
 		return out
 	}
-
-	get := func(id string) *EntityState {
-		if id == "" {
-			return nil
-		}
-		return docs[id]
-	}
-
-	for _, id := range cfg.Sensors {
-		doc := get(id)
-		if doc == nil {
-			continue
-		}
-		out["sensors"] = append(out["sensors"].([]interface{}), map[string]interface{}{
-			"entity_id": doc.EntityID,
-			"name":      friendlyName(*doc),
-			"state":     doc.State,
-			"unit":      attrString(*doc, "unit_of_measurement"),
-		})
-	}
-
-	for _, id := range cfg.Numbers {
-		doc := get(id)
-		if doc == nil {
-			continue
-		}
-		value, ok := attrFloat(*doc, "state")
-		if !ok {
-			// EntityState.State carries the raw value; attributes don't.
-			value, ok = parseFiniteNumber(doc.State)
-		}
-		if !ok || doc.State == "unavailable" || doc.State == "unknown" {
-			continue
-		}
-		minv, maxv, valid := numberBounds(*doc)
-		if !valid {
-			continue
-		}
-		step, _ := attrFloat(*doc, "step")
-		if step == 0 {
-			step = 1
-		}
-		out["numbers"] = append(out["numbers"].([]interface{}), map[string]interface{}{
-			"entity_id": doc.EntityID,
-			"name":      friendlyName(*doc),
-			"value":     value,
-			"min":       minv,
-			"max":       maxv,
-			"step":      step,
-			"unit":      attrString(*doc, "unit_of_measurement"),
-		})
-	}
-
-	for _, id := range cfg.Covers {
-		doc := get(id)
-		if doc == nil {
-			continue
-		}
-		pos, ok := attrFloat(*doc, "current_position")
-		if !ok {
-			if doc.State == "open" {
-				pos = 100
-			} else {
-				pos = 0
-			}
-		}
-		out["covers"] = append(out["covers"].([]interface{}), map[string]interface{}{
-			"entity_id": doc.EntityID,
-			"name":      friendlyName(*doc),
-			"position":  int(pos),
-		})
-	}
-
-	for _, id := range cfg.MediaPlayers {
-		doc := get(id)
-		if doc == nil {
-			continue
-		}
-		out["media_players"] = append(out["media_players"].([]interface{}), map[string]interface{}{
-			"entity_id": doc.EntityID,
-			"name":      friendlyName(*doc),
-			"state":     doc.State,
-		})
-	}
-
-	for _, id := range cfg.Scenes {
-		doc := get(id)
-		if doc == nil {
-			continue
-		}
-		out["scenes"] = append(out["scenes"].([]interface{}), map[string]interface{}{
-			"entity_id": doc.EntityID,
-			"name":      friendlyName(*doc),
-		})
-	}
-
-	if w := get(cfg.Weather); w != nil {
-		forecast := interface{}([]interface{}{})
-		if w.Attributes != nil {
-			if fc, ok := w.Attributes["forecast"]; ok {
-				forecast = fc
-			}
-		}
-		temp, _ := attrFloat(*w, "temperature")
-		out["weather"] = map[string]interface{}{
-			"entity_id":   w.EntityID,
-			"name":        friendlyName(*w),
-			"state":       w.State,
-			"temperature": temp,
-			"unit":        attrString(*w, "temperature_unit"),
-			"forecast":    forecast,
-		}
-	}
-
+	out["sensors"] = buildSensorDisplays(docs, cfg.Sensors)
+	out["numbers"] = buildNumberDisplays(docs, cfg.Numbers)
+	out["covers"] = buildCoverDisplays(docs, cfg.Covers)
+	out["media_players"] = buildMediaPlayerDisplays(docs, cfg.MediaPlayers)
+	out["scenes"] = buildSceneDisplays(docs, cfg.Scenes)
+	out["weather"] = buildWeatherDisplay(docs, cfg.Weather)
 	return out
 }

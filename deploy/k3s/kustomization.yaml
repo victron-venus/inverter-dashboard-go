@@ -9,4 +9,4 @@ resources:
   - 05-ingress.yaml
 images:
   - name: alvit/inverter-dashboard-go
-    newTag: latest
+    newTag: 1.9.19

@@ -254,9 +254,9 @@ func TestStoreLimitsAreAtomicAndDedupeIsBounded(t *testing.T) {
 	s := testStore(t)
 	sub := validTestSubscription(t)
 	for i := 0; i < maxSubscriptions; i++ {
-		copy := sub
-		copy.Endpoint += "/" + strconv.Itoa(i)
-		if err := s.Register(copy, DefaultPreferences()); err != nil {
+		subscriber := sub
+		subscriber.Endpoint += "/" + strconv.Itoa(i)
+		if err := s.Register(subscriber, DefaultPreferences()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -299,12 +299,12 @@ func TestGlobalTestRateIsPersistedAcrossEndpoints(t *testing.T) {
 	sub := validTestSubscription(t)
 	now := time.Now()
 	for i := 0; i < 11; i++ {
-		copy := sub
-		copy.Endpoint += "/" + strconv.Itoa(i)
-		if err := s.Register(copy, DefaultPreferences()); err != nil {
+		candidate := sub
+		candidate.Endpoint += "/" + strconv.Itoa(i)
+		if err := s.Register(candidate, DefaultPreferences()); err != nil {
 			t.Fatal(err)
 		}
-		err := s.QueueTest(copy.Endpoint, now)
+		err := s.QueueTest(candidate.Endpoint, now)
 		if i < 10 && err != nil {
 			t.Fatal(err)
 		}

@@ -32,12 +32,13 @@ type Config struct {
 
 // Client polls GET /v1/snapshot and can POST /v1/commands/{name}.
 type Client struct {
-	cfg         Config
-	http        *http.Client
-	apply       func(*state.State)
-	onStatus    func(connected bool)
-	connected   atomic.Bool
-	ctx         context.Context
+	cfg       Config
+	http      *http.Client
+	apply     func(*state.State)
+	onStatus  func(connected bool)
+	connected atomic.Bool
+	// Lifecycle-owned context canceled in Stop and awaited via done.
+	ctx         context.Context // NOSONAR(S8242)
 	cancel      context.CancelFunc
 	done        chan struct{}
 	lifecycleMu sync.Mutex

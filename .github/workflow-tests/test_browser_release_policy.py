@@ -46,8 +46,8 @@ class BrowserReleasePolicyTests(unittest.TestCase):
         self.assertEqual({(row["goarch"], row["name"]) for row in targets if row["goos"] == "darwin"},
                          {("arm64", "macos-silicon"), ("amd64", "macos-intel")})
         policy = json.loads((ROOT / ".release-policy.json").read_text())
-        self.assertTrue({"release-inputs-macos-silicon.json", "release-inputs-macos-intel.json"}
-                        <= set(policy["versioning"]["required_build_receipts"]))
+        self.assertLessEqual({"release-inputs-macos-silicon.json", "release-inputs-macos-intel.json"},
+                             set(policy["versioning"]["required_build_receipts"]))
 
     def test_browser_route_remains_required_and_channel_selection_is_explicit(self):
         browser = workflow("ci.yml")["jobs"]["browser-compatibility"]

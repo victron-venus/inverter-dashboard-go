@@ -15,6 +15,8 @@ import (
 // maxNotifications caps the ring buffer of notifications kept for clients.
 const maxNotifications = 100
 
+const victronBannerPrefix = "victron-"
+
 // onNotificationMessage handles inverter/notifications payloads
 // ({"id","level","title","body","source","ts"}, the desktop reference's
 // MqttNotification shape) and appends them to the shared state so clients
@@ -115,10 +117,16 @@ func (c *Client) onAlarmMessage(client mqtt.Client, msg mqtt.Message) {
 		return
 	}
 
-	id := "victron-" + topic
+	id, service, name := alarmBannerIdentity(topic)
+	c.updateAlarmBanner(id, service, name, value)
+	c.triggerHandler()
+}
+
+func alarmBannerIdentity(topic string) (id, service, name string) {
+	id = victronBannerPrefix + topic
 	parts := strings.Split(topic, "/")
-	service := "device"
-	name := topic
+	service = "device"
+	name = topic
 	if len(parts) > 4 {
 		service = parts[2]
 		name = parts[len(parts)-1]
@@ -126,16 +134,22 @@ func (c *Client) onAlarmMessage(client mqtt.Client, msg mqtt.Message) {
 			service += "_" + parts[3]
 		}
 	}
+	return id, service, name
+}
 
+func alarmLevelText(value int) (level, stateTxt string) {
+	if value == 2 {
+		return "alarm", "Alarm"
+	}
+	return "warning", "Warning"
+}
+
+func (c *Client) updateAlarmBanner(id, service, name string, value int) {
 	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 	st := c.state
 	if value == 1 || value == 2 {
-		level := "warning"
-		stateTxt := "Warning"
-		if value == 2 {
-			level = "alarm"
-			stateTxt = "Alarm"
-		}
+		level, stateTxt := alarmLevelText(value)
 		st.Notifications = upsertNotification(st.Notifications, state.Notification{
 			ID:     id,
 			Level:  level,
@@ -143,17 +157,15 @@ func (c *Client) onAlarmMessage(client mqtt.Client, msg mqtt.Message) {
 			Body:   fmt.Sprintf("%s: %s", prettyAlarmName(name), stateTxt),
 			Source: "victron",
 		})
-	} else {
-		kept := st.Notifications[:0]
-		for _, n := range st.Notifications {
-			if n.ID != id {
-				kept = append(kept, n)
-			}
-		}
-		st.Notifications = kept
+		return
 	}
-	c.stateMu.Unlock()
-	c.triggerHandler()
+	kept := st.Notifications[:0]
+	for _, n := range st.Notifications {
+		if n.ID != id {
+			kept = append(kept, n)
+		}
+	}
+	st.Notifications = kept
 }
 
 func decodeAlarmValue(raw []byte) (int, bool) {
@@ -470,7 +482,7 @@ func (c *Client) applyPlatformNotification(msg mqtt.Message, generation, session
 	st := c.state
 	kept := st.Notifications[:0]
 	for _, n := range st.Notifications {
-		if !strings.HasPrefix(n.ID, "victron-") {
+		if !strings.HasPrefix(n.ID, victronBannerPrefix) {
 			kept = append(kept, n)
 		}
 	}
@@ -505,7 +517,7 @@ func (c *Client) resetNativeNotifications(clearBanners bool) {
 	defer c.stateMu.Unlock()
 	kept := c.state.Notifications[:0]
 	for _, notification := range c.state.Notifications {
-		if notification.Source != "victron" && !strings.HasPrefix(notification.ID, "victron-") {
+		if notification.Source != "victron" && !strings.HasPrefix(notification.ID, victronBannerPrefix) {
 			kept = append(kept, notification)
 		}
 	}

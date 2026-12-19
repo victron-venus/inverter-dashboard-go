@@ -20,7 +20,10 @@ import (
 	webpush "github.com/SherClockHolmes/webpush-go"
 )
 
-const maxStoreBytes = 8 << 20
+const (
+	maxStoreBytes = 8 << 20
+	stateFileName = "state.json"
+)
 
 type diskState struct {
 	SchemaVersion int                           `json:"schemaVersion"`
@@ -84,7 +87,7 @@ func OpenStore(directory string) (*Store, error) {
 		return nil, err
 	}
 	_, lockErr := os.Lstat(filepath.Join(directory, "writer.lock"))
-	_, stateErr := os.Lstat(filepath.Join(directory, "state.json"))
+	_, stateErr := os.Lstat(filepath.Join(directory, stateFileName))
 	if lockErr == nil && errors.Is(stateErr, os.ErrNotExist) {
 		return nil, errors.New("initialized push state is missing; application key was not regenerated")
 	}
@@ -105,7 +108,7 @@ func OpenStore(directory string) (*Store, error) {
 }
 
 func (s *Store) load() error {
-	path := filepath.Join(s.directory, "state.json")
+	path := filepath.Join(s.directory, stateFileName)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		private, public, err := webpush.GenerateVAPIDKeys()
 		if err != nil {
@@ -137,26 +140,42 @@ func validDiskState(data diskState) bool {
 	if data.SchemaVersion != 1 || data.Subscriptions == nil || len(data.Subscriptions) > maxSubscriptions || len(data.Dedupe) > maxDedupe || len(data.Queue) > maxPending || len(data.Tests) > 10 {
 		return false
 	}
-	private, err := base64.RawURLEncoding.DecodeString(data.PrivateKey)
+	if !validKeyPair(data.PrivateKey, data.PublicKey) {
+		return false
+	}
+	return validSubscriptions(data.Subscriptions) && validDedupe(data.Dedupe) && validQueue(data)
+}
+
+func validKeyPair(privateKey, publicKey string) bool {
+	private, err := base64.RawURLEncoding.DecodeString(privateKey)
 	if err != nil {
 		return false
 	}
 	key, err := ecdh.P256().NewPrivateKey(private)
-	if err != nil || base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()) != data.PublicKey {
-		return false
-	}
-	for id, sub := range data.Subscriptions {
+	return err == nil && base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()) == publicKey
+}
+
+func validSubscriptions(subscriptions map[string]storedSubscription) bool {
+	for id, sub := range subscriptions {
 		if id != subscriptionID(sub.Subscription.Endpoint) || validateSubscription(sub.Subscription) != nil {
 			return false
 		}
 	}
+	return true
+}
+
+func validDedupe(ids []string) bool {
 	seen := map[string]bool{}
-	for _, id := range data.Dedupe {
+	for _, id := range ids {
 		if !digestID(id) || seen[id] {
 			return false
 		}
 		seen[id] = true
 	}
+	return true
+}
+
+func validQueue(data diskState) bool {
 	queued := map[string]bool{}
 	for _, item := range data.Queue {
 		_, exists := data.Subscriptions[item.SubscriptionID]
@@ -193,7 +212,7 @@ func (s *Store) save(data diskState) error {
 	if err != nil {
 		return errors.New("push state cannot be saved")
 	}
-	if err = os.Rename(name, filepath.Join(s.directory, "state.json")); err != nil {
+	if err = os.Rename(name, filepath.Join(s.directory, stateFileName)); err != nil {
 		return errors.New("push state cannot be committed")
 	}
 	directory, err := os.Open(s.directory)
@@ -363,17 +382,24 @@ func (s *Store) Enqueue(payload Payload, epoch string, prime bool) error {
 		if prime {
 			return true, nil
 		}
-		for id, sub := range data.Subscriptions {
-			if !sub.Preferences.allows(payload.Kind) {
-				continue
-			}
-			if len(data.Queue) >= maxPending {
-				return false, errCapacity
-			}
-			data.Queue = append(data.Queue, delivery{ID: payload.EventKey + ":" + id, SubscriptionID: id, Epoch: epoch, Payload: payload})
+		if err := enqueueDeliveries(data, payload, epoch); err != nil {
+			return false, err
 		}
 		return true, nil
 	})
+}
+
+func enqueueDeliveries(data *diskState, payload Payload, epoch string) error {
+	for id, sub := range data.Subscriptions {
+		if !sub.Preferences.allows(payload.Kind) {
+			continue
+		}
+		if len(data.Queue) >= maxPending {
+			return errCapacity
+		}
+		data.Queue = append(data.Queue, delivery{ID: payload.EventKey + ":" + id, SubscriptionID: id, Epoch: epoch, Payload: payload})
+	}
+	return nil
 }
 
 func (s *Store) skipEnqueue(key, epoch string) (bool, error) {

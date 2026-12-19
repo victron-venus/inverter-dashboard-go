@@ -16,13 +16,18 @@ const pending = new Map()
 const waitingStates = new Map()
 let reverseStateObserved
 const reverseStateArrival = new Promise(resolve => { reverseStateObserved = resolve })
+function stateSoc(mode) {
+  if (mode === 'wrong-soc') return 41
+  if (mode === 'public' || mode === 'missing-public') return 61
+  return 42
+}
 function flushState(mode) {
   if (![...pending.values()].includes(mode)) return
   for (const [response, waitingMode] of waitingStates) {
     if (waitingMode !== mode) continue
     waitingStates.delete(response)
     response.setHeader('Content-Type', 'application/json')
-    response.end(JSON.stringify({ soc: mode === 'wrong-soc' ? 41 : mode === 'public' || mode === 'missing-public' ? 61 : 42 }))
+    response.end(JSON.stringify({ soc: stateSoc(mode) }))
   }
 }
 // Request data selects a precomputed page; it is never interpolated into HTML.
@@ -75,84 +80,103 @@ const server = http.createServer((req, res) => {
   res.writeHead(404).end()
 })
 
+const READINESS_CASES = [
+  { mode: 'ready', soc: 42 },
+  { mode: 'reverse-arrival', soc: 42 },
+  { mode: 'public', soc: 61, publicMode: true },
+  { mode: 'missing-js', soc: 42, rejects: true },
+  { mode: 'stalled', soc: 42, rejects: true },
+  { mode: 'disconnected', soc: 42, rejects: true },
+  { mode: 'wrong-soc', soc: 42, rejects: true },
+  { mode: 'missing-public', soc: 61, publicMode: true, rejects: true },
+]
+
+function releaseHeldResponses(mode) {
+  for (const responses of [pending, waitingStates]) {
+    for (const [response, responseMode] of responses) {
+      if (responseMode !== mode) continue
+      responses.delete(response)
+      response.destroy()
+    }
+  }
+}
+
+async function awaitReverseArrival(page, mode) {
+  let timer
+  try {
+    await Promise.race([
+      reverseStateArrival,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Reverse-order state request did not arrive')), 10000) }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+  assert([...waitingStates.values()].includes(mode), 'State must wait for its own noncritical request')
+  assert(![...pending.values()].includes(mode), 'Reverse-order control must start state first')
+  await page.evaluate(() => { void fetch('/noncritical?mode=reverse-arrival') })
+}
+
+async function assertHydration(page, mode, soc, publicMode, rejects) {
+  if (rejects) {
+    await assert.rejects(waitForHydratedDashboard(page, soc, publicMode), { name: 'TimeoutError' })
+    return
+  }
+  await waitForHydratedDashboard(page, soc, publicMode)
+  assert([...pending.values()].includes(mode), 'Readiness must pass while its noncritical request is outstanding')
+}
+
+async function runReadinessCase(browser, origin, spec) {
+  const { mode, soc, publicMode = false, rejects = false } = spec
+  // Isolate held requests as well as DOM/storage: some browser network stacks
+  // share a per-origin connection limit across otherwise fresh contexts.
+  const context = await browser.newContext({ serviceWorkers: 'block' })
+  context.setDefaultTimeout(10000)
+  // Hosted browser scheduling can exceed 15s before the document request starts.
+  // Keep document loading bounded separately from the 10s readiness assertions.
+  context.setDefaultNavigationTimeout(30000)
+  const traffic = { mode, requested: [], completed: [], failed: [], browserErrors: [] }
+  try {
+    const blocked = []
+    await context.route('**/*', route => {
+      const url = new URL(route.request().url())
+      if (url.origin === origin) return route.continue()
+      blocked.push(url.origin)
+      return route.abort('blockedbyclient')
+    })
+    const page = await context.newPage()
+    page.on('request', request => traffic.requested.push(new URL(request.url()).pathname))
+    page.on('requestfinished', request => traffic.completed.push(new URL(request.url()).pathname))
+    page.on('requestfailed', request => traffic.failed.push({ path: new URL(request.url()).pathname, error: request.failure()?.errorText }))
+    page.on('pageerror', error => traffic.browserErrors.push(error.message))
+    await page.goto(`${origin}/?mode=${mode}`, { waitUntil: 'load' })
+    if (mode === 'reverse-arrival') await awaitReverseArrival(page, mode)
+    await assertHydration(page, mode, soc, publicMode, rejects)
+    assert.deepEqual(blocked, [], 'Control fixtures must remain local')
+    console.log(`PASS readiness ${mode}${rejects ? ' rejected' : ' with pending traffic'}`)
+  } catch (error) {
+    console.error('FAIL readiness control', JSON.stringify({ ...traffic, pending: [...pending.values()], waitingStates: [...waitingStates.values()] }))
+    throw error
+  } finally {
+    await context.close()
+    releaseHeldResponses(mode)
+  }
+}
+
 async function runReadinessControls() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   let browser
   try {
-    const unknownPage = await fetch(`http://127.0.0.1:${server.address().port}/?mode=%3Cscript%3E`)
+    const origin = `http://127.0.0.1:${server.address().port}`
+    const unknownPage = await fetch(`${origin}/?mode=%3Cscript%3E`)
     assert.equal(unknownPage.status, 404, 'Unknown fixture modes must not produce HTML')
     browser = await playwright[engine].launch({ headless: true, ...(channel ? { channel } : {}) })
-    const cases = [
-      { mode: 'ready', soc: 42 },
-      { mode: 'reverse-arrival', soc: 42 },
-      { mode: 'public', soc: 61, publicMode: true },
-      { mode: 'missing-js', soc: 42, rejects: true },
-      { mode: 'stalled', soc: 42, rejects: true },
-      { mode: 'disconnected', soc: 42, rejects: true },
-      { mode: 'wrong-soc', soc: 42, rejects: true },
-      { mode: 'missing-public', soc: 61, publicMode: true, rejects: true },
-    ]
-    // Isolate held requests as well as DOM/storage: some browser network stacks
-    // share a per-origin connection limit across otherwise fresh contexts.
-    for (const { mode, soc, publicMode = false, rejects = false } of cases) {
-      const context = await browser.newContext({ serviceWorkers: 'block' })
-      context.setDefaultTimeout(10000)
-      // Hosted browser scheduling can exceed 15s before the document request starts.
-      // Keep document loading bounded separately from the 10s readiness assertions.
-      context.setDefaultNavigationTimeout(30000)
-      const traffic = { mode, requested: [], completed: [], failed: [], browserErrors: [] }
-      try {
-        const blocked = []
-        await context.route('**/*', route => {
-          const url = new URL(route.request().url())
-          if (url.origin === `http://127.0.0.1:${server.address().port}`) return route.continue()
-          blocked.push(url.origin)
-          return route.abort('blockedbyclient')
-        })
-        const page = await context.newPage()
-        page.on('request', request => traffic.requested.push(new URL(request.url()).pathname))
-        page.on('requestfinished', request => traffic.completed.push(new URL(request.url()).pathname))
-        page.on('requestfailed', request => traffic.failed.push({ path: new URL(request.url()).pathname, error: request.failure()?.errorText }))
-        page.on('pageerror', error => traffic.browserErrors.push(error.message))
-        await page.goto(`http://127.0.0.1:${server.address().port}/?mode=${mode}`, { waitUntil: 'load' })
-        if (mode === 'reverse-arrival') {
-          let timer
-          try {
-            await Promise.race([
-              reverseStateArrival,
-              new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Reverse-order state request did not arrive')), 10000) }),
-            ])
-          } finally {
-            clearTimeout(timer)
-          }
-          assert([...waitingStates.values()].includes(mode), 'State must wait for its own noncritical request')
-          assert(![...pending.values()].includes(mode), 'Reverse-order control must start state first')
-          await page.evaluate(() => { void fetch('/noncritical?mode=reverse-arrival') })
-        }
-        if (rejects) {
-          await assert.rejects(waitForHydratedDashboard(page, soc, publicMode), { name: 'TimeoutError' })
-        } else {
-          await waitForHydratedDashboard(page, soc, publicMode)
-          assert([...pending.values()].includes(mode), 'Readiness must pass while its noncritical request is outstanding')
-        }
-        assert.deepEqual(blocked, [], 'Control fixtures must remain local')
-        console.log(`PASS readiness ${mode}${rejects ? ' rejected' : ' with pending traffic'}`)
-      } catch (error) {
-        console.error('FAIL readiness control', JSON.stringify({ ...traffic, pending: [...pending.values()], waitingStates: [...waitingStates.values()] }))
-        throw error
-      } finally {
-        await context.close()
-        for (const responses of [pending, waitingStates]) {
-          for (const [response, responseMode] of responses) {
-            if (responseMode !== mode) continue
-            responses.delete(response)
-            response.destroy()
-          }
-        }
-      }
-    }
-    const socketControl = await runSocketCloseControl(browser, `http://127.0.0.1:${server.address().port}`)
-    return [...cases.map(({ mode, rejects = false }) => ({ mode, expectedRejection: rejects, passed: true })), socketControl]
+    // Each control owns shared held-response maps, so they must run in order.
+    await READINESS_CASES.reduce(
+      (previous, spec) => previous.then(() => runReadinessCase(browser, origin, spec)),
+      Promise.resolve(),
+    )
+    const socketControl = await runSocketCloseControl(browser, origin)
+    return [...READINESS_CASES.map(({ mode, rejects = false }) => ({ mode, expectedRejection: rejects, passed: true })), socketControl]
   } finally {
     if (browser) await browser.close()
     for (const response of pending.keys()) response.destroy()

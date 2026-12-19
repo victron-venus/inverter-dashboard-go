@@ -38,78 +38,79 @@ var (
 	Version string = "dev"
 )
 
-func main() {
-	version.SetBuildVersion(Version)
+type cliFlags struct {
+	mqttHost    *string
+	mqttPort    *int
+	webPort     *int
+	sslCert     *string
+	sslKey      *string
+	showVersion *bool
+}
+
+func parseFlags() cliFlags {
 	// Command line flags - match Python exactly
-	var (
-		mqttHost    = flag.String("mqtt-host", "", "MQTT broker host")
-		mqttPort    = flag.Int("mqtt-port", 0, "MQTT broker port")
-		webPort     = flag.Int("port", 0, "Web server port")
-		sslCert     = flag.String("ssl-cert", "", "SSL certificate file")
-		sslKey      = flag.String("ssl-key", "", "SSL key file")
-		showVersion = flag.Bool("version", false, "Show version and exit")
-	)
-	flag.Parse()
-
-	// Show version and exit
-	if *showVersion {
-		fmt.Printf("Inverter Dashboard v%s\n", version.GetCurrent())
-		os.Exit(0)
+	return cliFlags{
+		mqttHost:    flag.String("mqtt-host", "", "MQTT broker host"),
+		mqttPort:    flag.Int("mqtt-port", 0, "MQTT broker port"),
+		webPort:     flag.Int("port", 0, "Web server port"),
+		sslCert:     flag.String("ssl-cert", "", "SSL certificate file"),
+		sslKey:      flag.String("ssl-key", "", "SSL key file"),
+		showVersion: flag.Bool("version", false, "Show version and exit"),
 	}
+}
 
-	// Docker HEALTHCHECK mode: the runtime image ships no wget/curl, so the
-	// container probes itself with this subcommand instead.
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		port := os.Getenv("WEB_PORT")
-		if port == "" {
-			port = "8080"
-		}
-		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%s/health", port))
-		if err != nil || resp.StatusCode != http.StatusOK {
-			os.Exit(1)
-		}
-		_ = resp.Body.Close() // best-effort; status already checked
-		os.Exit(0)
+// Docker HEALTHCHECK mode: the runtime image ships no wget/curl, so the
+// container probes itself with this subcommand instead.
+func healthcheckMode() bool {
+	return len(os.Args) > 1 && os.Args[1] == "healthcheck"
+}
+
+func runHealthcheck() {
+	port := os.Getenv("WEB_PORT")
+	if port == "" {
+		port = "8080"
 	}
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%s/health", port))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		os.Exit(1)
+	}
+	_ = resp.Body.Close() // best-effort; status already checked
+	os.Exit(0)
+}
 
-	// Initialize OpenTelemetry tracing
+// initTracing initializes OpenTelemetry tracing and returns a shutdown func
+// (nil when tracing failed to initialize) plus the tracer.
+func initTracing() (func(), trace.Tracer) {
 	traceCfg := tracing.DefaultConfig()
 	traceCfg.ServiceVersion = version.GetCurrent()
 	tp, tracer, err := tracing.InitTracer(traceCfg)
 	if err != nil {
 		slog.Error("Warning: failed to initialize tracing", "error", err)
-	} else {
-		defer func() { _ = tracing.Shutdown(context.Background(), tp) }()
+		return nil, tracer
 	}
+	return func() { _ = tracing.Shutdown(context.Background(), tp) }, tracer
+}
 
-	// Initialize structured logger
-	logger := logging.New(serviceName, version.GetCurrent(), slog.LevelInfo)
+func applyFlagOverrides(cfg *config.Config, flags cliFlags) {
+	if *flags.mqttHost != "" {
+		cfg.MQTT.Host = *flags.mqttHost
+	}
+	if *flags.mqttPort > 0 {
+		cfg.MQTT.Port = *flags.mqttPort
+	}
+	if *flags.webPort > 0 {
+		cfg.Web.Port = *flags.webPort
+	}
+}
 
-	// Load configuration - Python uses environment only
-	cfg, err := config.Load("")
-	if err != nil {
-		logger.Error(logging.DefaultContext(), "Failed to load configuration", "error", err)
-		os.Exit(1)
+func protocolFor(sslCert, sslKey string) string {
+	if sslCert != "" && sslKey != "" {
+		return "https"
 	}
+	return "http"
+}
 
-	// Override with command line flags if provided
-	if *mqttHost != "" {
-		cfg.MQTT.Host = *mqttHost
-	}
-	if *mqttPort > 0 {
-		cfg.MQTT.Port = *mqttPort
-	}
-	if *webPort > 0 {
-		cfg.Web.Port = *webPort
-	}
-
-	// Determine protocol
-	proto := "http"
-	if *sslCert != "" && *sslKey != "" {
-		proto = "https"
-	}
-
-	// Print startup info using structured logger
+func logStartup(logger *logging.Logger, cfg *config.Config, proto string) {
 	logger.Info(logging.DefaultContext(), "Starting Inverter Dashboard",
 		"version", version.GetCurrent(),
 		"mqtt_host", cfg.MQTT.Host,
@@ -123,31 +124,25 @@ func main() {
 		logger.Warn(logging.DefaultContext(), "DASHBOARD_SECRET is not set — dashboard is unprotected. "+
 			"Set DASHBOARD_SECRET env var for production use.")
 	}
+}
 
-	// Create MQTT client (also used as the shared state store for IGW mode).
-	settings.Init(cfg.CameraTopic, cfg.MQTT.Host, cfg.MQTT.Port)
+func applyStoredOverrides(cfg *config.Config) {
 	// Stored connection overrides win over env/config.yaml (restart to apply).
-	if ov := settings.Overrides(); len(ov) > 0 {
-		if v, ok := ov["mqtt_host"].(string); ok {
-			cfg.MQTT.Host = v
-		}
-		if v, ok := ov["mqtt_port"].(float64); ok {
-			cfg.MQTT.Port = int(v)
-		} else if v, ok := ov["mqtt_port"].(int); ok {
-			cfg.MQTT.Port = v
-		}
+	ov := settings.Overrides()
+	if len(ov) == 0 {
+		return
 	}
-
-	mqttConfigured := cfg.MQTTConfigured()
-	igwConfigured := cfg.GatewayConfigured()
-	if !mqttConfigured && !igwConfigured {
-		logger.Error(logging.DefaultContext(), "No telemetry source configured: set MQTT_HOST or enable gateway (GATEWAY_ENABLED + HTTPS URL + bearer token or complete Access credentials)")
-		os.Exit(1)
+	if v, ok := ov["mqtt_host"].(string); ok {
+		cfg.MQTT.Host = v
 	}
+	if v, ok := ov["mqtt_port"].(float64); ok {
+		cfg.MQTT.Port = int(v)
+	} else if v, ok := ov["mqtt_port"].(int); ok {
+		cfg.MQTT.Port = v
+	}
+}
 
-	pushService := push.NewService(push.Config{Enabled: cfg.WebPush.Enabled, DataDir: cfg.WebPush.DataDir, Subject: cfg.WebPush.Subject, Logger: logger.Logger})
-	defer pushService.Close()
-	pushService.Start()
+func createMQTTClient(cfg *config.Config, pushService *push.Service) *mqtt.Client {
 	mqttClient := mqtt.NewClient(cfg.MQTT.Host, cfg.MQTT.Port)
 	mqttClient.SetPushService(pushService)
 	// Water topics (dbus-pump on the Cerbo); empty portal ID disables
@@ -157,139 +152,143 @@ func main() {
 	if cfg.CameraTopic != "" {
 		mqttClient.SetCameraTopic(cfg.CameraTopic)
 	}
+	return mqttClient
+}
 
-	// Create Home Assistant client (optional)
-	var haClient *homeassistant.Client
-	if cfg.HomeAssistant != nil && cfg.HomeAssistant.URL != "" {
-		logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HomeAssistant config found, creating HA client")
-		logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HomeAssistant URL configured", "url", cfg.HomeAssistant.URL)
-		logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HA Entities configured",
-			"boolean_entities", len(cfg.HomeAssistant.BooleanEntities),
-			"switch_entities", len(cfg.HomeAssistant.SwitchEntities),
-			"appliance_entities", len(cfg.HomeAssistant.ApplianceEntities),
-		)
-
-		haClient = homeassistant.NewClient(cfg.HomeAssistant)
-		if ov := settings.Overrides(); haClient != nil && len(ov) > 0 {
-			if err := haClient.OverrideCredentials(
-				strVal(ov["ha_url"]),
-				strVal(ov["ha_token"]),
-			); err != nil {
-				logger.Warn(logging.DefaultContext().With("component", "homeassistant"), "Ignoring invalid Home Assistant settings override", "error", err)
-			}
-		}
-		logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HA client created",
-			"configured", haClient != nil && haClient.IsDirectMode(),
-			"direct_mode", haClient.IsDirectMode(),
-		)
-	} else {
+// createHAClient creates the optional Home Assistant client.
+func createHAClient(cfg *config.Config, logger *logging.Logger) *homeassistant.Client {
+	if cfg.HomeAssistant == nil || cfg.HomeAssistant.URL == "" {
 		logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HomeAssistant config NOT found (nil or empty URL)")
+		return nil
 	}
-
-	var gwClient *gateway.Client
-	dualPath := mqttConfigured && igwConfigured
-	mqttReachable := false
-
-	if mqttConfigured {
-		// Prefer Cerbo MQTT when host is set and the broker answers (desktop policy).
-		for attempt := 1; attempt <= 10; attempt++ {
-			if err := startMQTT(mqttClient); err != nil {
-				logger.Warn(logging.DefaultContext().With("component", "mqtt"), "MQTT connection attempt failed",
-					"attempt", attempt,
-					"error", err,
-				)
-				if attempt < 10 {
-					time.Sleep(5 * time.Second)
-				}
-			} else {
-				mqttReachable = true
-				break
-			}
-		}
-		if !mqttReachable && !igwConfigured {
-			logger.Error(logging.DefaultContext().With("component", "mqtt"), "MQTT connection failed after 10 attempts")
-			os.Exit(1)
-		}
-		if mqttReachable {
-			defer mqttClient.Disconnect()
-		} else if dualPath {
-			logger.Warn(logging.DefaultContext().With("component", "mqtt"),
-				"MQTT unreachable — failover to IGW (will probe MQTT periodically)")
-		}
-	}
-
-	source := config.ChooseStartupSource(mqttConfigured, igwConfigured, mqttReachable)
-	useIGW := source == config.DataSourceIGW
-	logger.Info(logging.DefaultContext().With("component", "telemetry"),
-		"Telemetry source selected",
-		"source", string(source),
-		"mqtt_configured", mqttConfigured,
-		"igw_configured", igwConfigured,
-		"mqtt_reachable", mqttReachable,
-		"dual_path", dualPath,
+	logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HomeAssistant config found, creating HA client")
+	logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HomeAssistant URL configured", "url", cfg.HomeAssistant.URL)
+	logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HA Entities configured",
+		"boolean_entities", len(cfg.HomeAssistant.BooleanEntities),
+		"switch_entities", len(cfg.HomeAssistant.SwitchEntities),
+		"appliance_entities", len(cfg.HomeAssistant.ApplianceEntities),
 	)
 
-	if useIGW {
-		mqttClient.EnableGatewayMode()
-		interval := time.Duration(cfg.Gateway.PollIntervalSec) * time.Second
-		if interval <= 0 {
-			interval = 2 * time.Second
-		}
-		var err error
-		gwClient, err = gateway.NewClient(gateway.Config{
-			URL:                cfg.Gateway.URL,
-			AccessClientID:     cfg.Gateway.AccessClientID,
-			AccessClientSecret: cfg.Gateway.AccessClientSecret,
-			APIToken:           cfg.Gateway.APIToken,
-			PollInterval:       interval,
-			MapOptions: gateway.MapOptions{
-				WaterInstancesConfigured: true,
-				TankInstance:             cfg.Cerbo.TankInstance,
-				PumpInstance:             cfg.Cerbo.PumpInstance,
-				ValveInstance:            cfg.Cerbo.ValveInstance,
-				EVInstance:               cfg.Cerbo.EVInstance,
-				EVChargerInstance:        cfg.Cerbo.EVChargerInstance,
-				EVInstancesConfigured:    true,
-			},
-		}, func(st *state.State) {
-			mqttClient.ApplyState(st)
-		}, mqttClient.SetGatewayConnected)
-		if err != nil {
-			logger.Error(logging.DefaultContext().With("component", "gateway"), "Failed to create IGW client", "error", err)
-			os.Exit(1)
-		}
-		mqttClient.SetGatewayPublisher(func(action string, payload interface{}) error {
-			name, ok := gateway.MapDashboardAction(action)
-			if !ok {
-				return fmt.Errorf("%w: %s", gateway.ErrCommandNotOnGateway, action)
-			}
-			body := payload
-			if body == nil {
-				body = map[string]any{}
-			}
-			return gwClient.PostCommand(context.Background(), name, body)
-		})
-		gwClient.Start()
-		defer gwClient.Stop()
-		mode := "IGW-only"
-		if dualPath {
-			mode = "IGW failover (MQTT preferred when reachable)"
-		}
-		logger.Info(logging.DefaultContext().With("component", "gateway"),
-			"Polling IGW /v1/snapshot",
-			"mode", mode,
-			"url", cfg.Gateway.URL,
-			"poll_interval_sec", int(interval.Seconds()),
-		)
-
-		// Dual-path recovery: while on IGW after MQTT failure, probe Cerbo
-		// periodically and switch back when the broker answers (desktop parity).
-		if dualPath && !mqttReachable {
-			go mqttRecoveryProbe(mqttClient, gwClient, logger)
+	haClient := homeassistant.NewClient(cfg.HomeAssistant)
+	if ov := settings.Overrides(); haClient != nil && len(ov) > 0 {
+		if err := haClient.OverrideCredentials(
+			strVal(ov["ha_url"]),
+			strVal(ov["ha_token"]),
+		); err != nil {
+			logger.Warn(logging.DefaultContext().With("component", "homeassistant"), "Ignoring invalid Home Assistant settings override", "error", err)
 		}
 	}
+	logger.Info(logging.DefaultContext().With("component", "homeassistant"), "HA client created",
+		"configured", haClient != nil && haClient.IsDirectMode(),
+		"direct_mode", haClient.IsDirectMode(),
+	)
+	return haClient
+}
 
-	// Start HA polling if configured
+// connectMQTT tries Cerbo MQTT up to 10 times and reports whether it connected.
+func connectMQTT(mqttClient *mqtt.Client, igwConfigured, dualPath bool, logger *logging.Logger) bool {
+	// Prefer Cerbo MQTT when host is set and the broker answers (desktop policy).
+	mqttReachable := false
+	for attempt := 1; attempt <= 10; attempt++ {
+		if err := startMQTT(mqttClient); err != nil {
+			logger.Warn(logging.DefaultContext().With("component", "mqtt"), "MQTT connection attempt failed",
+				"attempt", attempt,
+				"error", err,
+			)
+			if attempt < 10 {
+				time.Sleep(5 * time.Second)
+			}
+			continue
+		}
+		mqttReachable = true
+		break
+	}
+	if !mqttReachable && !igwConfigured {
+		logger.Error(logging.DefaultContext().With("component", "mqtt"), "MQTT connection failed after 10 attempts")
+		os.Exit(1)
+	}
+	if !mqttReachable && dualPath {
+		logger.Warn(logging.DefaultContext().With("component", "mqtt"),
+			"MQTT unreachable — failover to IGW (will probe MQTT periodically)")
+	}
+	return mqttReachable
+}
+
+func gatewayPollInterval(cfg *config.Config) time.Duration {
+	interval := time.Duration(cfg.Gateway.PollIntervalSec) * time.Second
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	return interval
+}
+
+func gatewayMapOptions(cfg *config.Config) gateway.MapOptions {
+	return gateway.MapOptions{
+		WaterInstancesConfigured: true,
+		TankInstance:             cfg.Cerbo.TankInstance,
+		PumpInstance:             cfg.Cerbo.PumpInstance,
+		ValveInstance:            cfg.Cerbo.ValveInstance,
+		EVInstance:               cfg.Cerbo.EVInstance,
+		EVChargerInstance:        cfg.Cerbo.EVChargerInstance,
+		EVInstancesConfigured:    true,
+	}
+}
+
+func gatewayCommandPublisher(gwClient *gateway.Client) func(string, interface{}) error {
+	return func(action string, payload interface{}) error {
+		name, ok := gateway.MapDashboardAction(action)
+		if !ok {
+			return fmt.Errorf("%w: %s", gateway.ErrCommandNotOnGateway, action)
+		}
+		body := payload
+		if body == nil {
+			body = map[string]any{}
+		}
+		return gwClient.PostCommand(context.Background(), name, body)
+	}
+}
+
+// startGateway creates, wires, and starts the IGW client. The caller owns Stop.
+func startGateway(cfg *config.Config, mqttClient *mqtt.Client, dualPath, mqttReachable bool, logger *logging.Logger) *gateway.Client {
+	mqttClient.EnableGatewayMode()
+	interval := gatewayPollInterval(cfg)
+	gwClient, err := gateway.NewClient(gateway.Config{
+		URL:                cfg.Gateway.URL,
+		AccessClientID:     cfg.Gateway.AccessClientID,
+		AccessClientSecret: cfg.Gateway.AccessClientSecret,
+		APIToken:           cfg.Gateway.APIToken,
+		PollInterval:       interval,
+		MapOptions:         gatewayMapOptions(cfg),
+	}, func(st *state.State) {
+		mqttClient.ApplyState(st)
+	}, mqttClient.SetGatewayConnected)
+	if err != nil {
+		logger.Error(logging.DefaultContext().With("component", "gateway"), "Failed to create IGW client", "error", err)
+		os.Exit(1)
+	}
+	mqttClient.SetGatewayPublisher(gatewayCommandPublisher(gwClient))
+	gwClient.Start()
+	mode := "IGW-only"
+	if dualPath {
+		mode = "IGW failover (MQTT preferred when reachable)"
+	}
+	logger.Info(logging.DefaultContext().With("component", "gateway"),
+		"Polling IGW /v1/snapshot",
+		"mode", mode,
+		"url", cfg.Gateway.URL,
+		"poll_interval_sec", int(interval.Seconds()),
+	)
+
+	// Dual-path recovery: while on IGW after MQTT failure, probe Cerbo
+	// periodically and switch back when the broker answers (desktop parity).
+	if dualPath && !mqttReachable {
+		go mqttRecoveryProbe(mqttClient, gwClient, logger)
+	}
+	return gwClient
+}
+
+// startHAPoller starts the Home Assistant poller when direct mode is active.
+func startHAPoller(haClient *homeassistant.Client, logger *logging.Logger) {
 	if haClient != nil {
 		logger.Debug(logging.DefaultContext().With("component", "homeassistant"), "Checking if HA polling should start",
 			"ha_client", haClient != nil,
@@ -305,6 +304,96 @@ func main() {
 			"direct_mode", haClient != nil && haClient.IsDirectMode(),
 		)
 	}
+}
+
+func main() {
+	version.SetBuildVersion(Version)
+	flags := parseFlags()
+	flag.Parse()
+
+	// Show version and exit
+	if *flags.showVersion {
+		fmt.Printf("Inverter Dashboard v%s\n", version.GetCurrent())
+		os.Exit(0)
+	}
+
+	if healthcheckMode() {
+		runHealthcheck()
+	}
+
+	// Initialize OpenTelemetry tracing
+	shutdownTracing, tracer := initTracing()
+	if shutdownTracing != nil {
+		defer shutdownTracing()
+	}
+
+	// Initialize structured logger
+	logger := logging.New(serviceName, version.GetCurrent(), slog.LevelInfo)
+
+	// Load configuration - Python uses environment only
+	cfg, err := config.Load("")
+	if err != nil {
+		logger.Error(logging.DefaultContext(), "Failed to load configuration", "error", err)
+		os.Exit(1)
+	}
+
+	// Override with command line flags if provided
+	applyFlagOverrides(cfg, flags)
+
+	// Determine protocol
+	proto := protocolFor(*flags.sslCert, *flags.sslKey)
+
+	// Print startup info using structured logger
+	logStartup(logger, cfg, proto)
+
+	// Create MQTT client (also used as the shared state store for IGW mode).
+	settings.Init(cfg.CameraTopic, cfg.MQTT.Host, cfg.MQTT.Port)
+	applyStoredOverrides(cfg)
+
+	mqttConfigured := cfg.MQTTConfigured()
+	igwConfigured := cfg.GatewayConfigured()
+	if !mqttConfigured && !igwConfigured {
+		logger.Error(logging.DefaultContext(), "No telemetry source configured: set MQTT_HOST or enable gateway (GATEWAY_ENABLED + HTTPS URL + bearer token or complete Access credentials)")
+		os.Exit(1)
+	}
+
+	pushService := push.NewService(push.Config{Enabled: cfg.WebPush.Enabled, DataDir: cfg.WebPush.DataDir, Subject: cfg.WebPush.Subject, Logger: logger.Logger})
+	defer pushService.Close()
+	pushService.Start()
+	mqttClient := createMQTTClient(cfg, pushService)
+
+	// Create Home Assistant client (optional)
+	haClient := createHAClient(cfg, logger)
+
+	var gwClient *gateway.Client
+	dualPath := mqttConfigured && igwConfigured
+	mqttReachable := false
+
+	if mqttConfigured {
+		mqttReachable = connectMQTT(mqttClient, igwConfigured, dualPath, logger)
+		if mqttReachable {
+			defer mqttClient.Disconnect()
+		}
+	}
+
+	source := config.ChooseStartupSource(mqttConfigured, igwConfigured, mqttReachable)
+	useIGW := source == config.DataSourceIGW
+	logger.Info(logging.DefaultContext().With("component", "telemetry"),
+		"Telemetry source selected",
+		"source", string(source),
+		"mqtt_configured", mqttConfigured,
+		"igw_configured", igwConfigured,
+		"mqtt_reachable", mqttReachable,
+		"dual_path", dualPath,
+	)
+
+	if useIGW {
+		gwClient = startGateway(cfg, mqttClient, dualPath, mqttReachable, logger)
+		defer gwClient.Stop()
+	}
+
+	// Start HA polling if configured
+	startHAPoller(haClient, logger)
 
 	// Set state callback for WebSocket broadcasts and metrics updates
 	mqttClient.SetMessageHandler(mqttMessageHandler(mqttClient, haClient))
@@ -319,7 +408,7 @@ func main() {
 	server := createServer(mqttClient, haClient, cfg, logger, tracer, pushService)
 
 	// Start server in a goroutine
-	go startServer(server, cfg, *sslCert, *sslKey, logger)
+	go startServer(server, cfg, *flags.sslCert, *flags.sslKey, logger)
 
 	// Wait for shutdown signal
 	waitForShutdown(server, mqttClient, haClient, logger)
@@ -521,7 +610,7 @@ func registerNotificationAssets(router *gin.Engine, readAsset func(string) ([]by
 
 }
 
-func startServer(server *gin.Engine, cfg *config.Config, sslCert string, sslKey string, logger *logging.Logger) {
+func startServer(server *gin.Engine, cfg *config.Config, sslCert, sslKey string, logger *logging.Logger) {
 	addr := fmt.Sprintf("%s:%d", cfg.Web.Host, cfg.Web.Port)
 	if sslCert != "" && sslKey != "" {
 		logger.Info(logging.DefaultContext().With("component", "http"), "Starting HTTPS web server", "addr", addr)

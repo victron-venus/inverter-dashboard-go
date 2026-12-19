@@ -61,30 +61,7 @@ func sample(kind, id string, value float64) Sample { return Sample{Kind: kind, I
 func TestProcessorSyntheticFreshBaselineOnlyAndNoGrid(t *testing.T) {
 	for _, kind := range []string{"pump", "valve", "ev", "soc"} {
 		t.Run(kind, func(t *testing.T) {
-			s, p, now := testProcessor(t)
-			a, b := 0., 1.
-			if kind == "ev" {
-				b = 100
-			}
-			if kind == "soc" {
-				a, b = 25, 19
-			}
-			_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", a)}, Retained: true}, now)
-			_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", b)}}, now.Add(time.Second))
-			if queueSize(s) != 0 {
-				t.Fatal("retained baseline notified")
-			}
-			_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", a)}}, now.Add(2*time.Second))
-			_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", b)}}, now.Add(3*time.Second))
-			if queueSize(s) == 0 {
-				t.Fatal("fresh transition missing")
-			}
-			_ = p.Reset("gateway", true, now.Add(4*time.Second))
-			_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", a)}}, now.Add(5*time.Second))
-			_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", b)}}, now.Add(36*time.Second))
-			if queueSize(s) != 0 {
-				t.Fatal("stale prior sample used")
-			}
+			runSyntheticFreshBaselineCase(t, kind)
 		})
 	}
 	s, p, now := testProcessor(t)
@@ -92,6 +69,39 @@ func TestProcessorSyntheticFreshBaselineOnlyAndNoGrid(t *testing.T) {
 	_ = p.Observe(Observation{Samples: []Sample{sample("grid", "a", 0)}}, now.Add(time.Second))
 	if queueSize(s) != 0 {
 		t.Fatal("grid inferred")
+	}
+}
+
+func syntheticBaselineBounds(kind string) (float64, float64) {
+	a, b := 0., 1.
+	if kind == "ev" {
+		b = 100
+	}
+	if kind == "soc" {
+		a, b = 25, 19
+	}
+	return a, b
+}
+
+func runSyntheticFreshBaselineCase(t *testing.T, kind string) {
+	t.Helper()
+	s, p, now := testProcessor(t)
+	a, b := syntheticBaselineBounds(kind)
+	_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", a)}, Retained: true}, now)
+	_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", b)}}, now.Add(time.Second))
+	if queueSize(s) != 0 {
+		t.Fatal("retained baseline notified")
+	}
+	_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", a)}}, now.Add(2*time.Second))
+	_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", b)}}, now.Add(3*time.Second))
+	if queueSize(s) == 0 {
+		t.Fatal("fresh transition missing")
+	}
+	_ = p.Reset("gateway", true, now.Add(4*time.Second))
+	_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", a)}}, now.Add(5*time.Second))
+	_ = p.Observe(Observation{Samples: []Sample{sample(kind, "device", b)}}, now.Add(36*time.Second))
+	if queueSize(s) != 0 {
+		t.Fatal("stale prior sample used")
 	}
 }
 func TestProcessorMissingCompleteSnapshotAndSelectionChangeReprime(t *testing.T) {
