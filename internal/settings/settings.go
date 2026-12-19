@@ -61,7 +61,7 @@ var (
 )
 
 // Init seeds defaults (camera topic from env) and loads any persisted file.
-func Init(cameraTopicFromEnv string, mqttHost string, mqttPort int) {
+func Init(cameraTopicFromEnv, mqttHost string, mqttPort int) {
 	cameraEnv = cameraTopicFromEnv
 	envDefaults = map[string]interface{}{
 		"MQTT_HOST": mqttHost,
