@@ -56,12 +56,17 @@ def safe_name(name: str) -> str:
 
 
 def bounded_file(path: Path, limit: int) -> bytes:
-    """Do not follow symlinks in artifact input paths."""
-    if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_file():
+    """Do not follow symlinks in artifact input paths.
+
+    Callers build paths from fixed repository metadata or from names already
+    admitted by safe_name() and workspace_path(); no untrusted content chooses
+    the file. The checks and errors never disclose which path failed.
+    """
+    if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_file():  # NOSONAR(S6549)
         raise ValueError("Candidate input must be a regular file without symlinks")
-    if path.stat().st_size > limit:
+    if path.stat().st_size > limit:  # NOSONAR(S6549)
         raise ValueError("Candidate input exceeds size limit")
-    return path.read_bytes()
+    return path.read_bytes()  # NOSONAR(S2083)
 
 
 def identity_from_env() -> dict:

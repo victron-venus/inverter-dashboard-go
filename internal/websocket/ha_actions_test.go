@@ -39,25 +39,7 @@ func TestRichHADispatchMakesRESTRequest(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.path, func(t *testing.T) {
 			posts := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body := `{"entity_id":"sensor.test","state":"0","attributes":{}}`
-				if r.Method == http.MethodPost {
-					posts++
-					if r.URL.Path != "/api/services/"+tc.path || r.Header.Get("Authorization") != "Bearer test-token" {
-						t.Errorf("unexpected target/auth: %s", r.URL)
-					}
-					var actual, expected map[string]interface{}
-					_ = json.NewDecoder(r.Body).Decode(&actual)
-					_ = json.Unmarshal([]byte(tc.body), &expected)
-					actualJSON, _ := json.Marshal(actual)
-					expectedJSON, _ := json.Marshal(expected)
-					if string(actualJSON) != string(expectedJSON) {
-						t.Errorf("body=%s, want=%s", actualJSON, expectedJSON)
-					}
-					body = `[]`
-				}
-				_, _ = fmt.Fprint(w, body)
-			}))
+			server := httptest.NewServer(richHADispatchHandler(t, tc.path, tc.body, &posts))
 			defer server.Close()
 			var msg Message
 			if err := json.Unmarshal([]byte(tc.message), &msg); err != nil {
@@ -75,6 +57,33 @@ func TestRichHADispatchMakesRESTRequest(t *testing.T) {
 				t.Errorf("posts=%d, daemon commands=%v", posts, mqtt.Published())
 			}
 		})
+	}
+}
+
+func richHADispatchHandler(t *testing.T, path, wantBody string, posts *int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body := `{"entity_id":"sensor.test","state":"0","attributes":{}}`
+		if r.Method == http.MethodPost {
+			*posts++
+			if r.URL.Path != "/api/services/"+path || r.Header.Get("Authorization") != "Bearer test-token" {
+				t.Errorf("unexpected target/auth: %s", r.URL)
+			}
+			assertJSONBodyMatches(t, r, wantBody)
+			body = `[]`
+		}
+		_, _ = fmt.Fprint(w, body)
+	}
+}
+
+func assertJSONBodyMatches(t *testing.T, r *http.Request, want string) {
+	t.Helper()
+	var actual, expected map[string]interface{}
+	_ = json.NewDecoder(r.Body).Decode(&actual)
+	_ = json.Unmarshal([]byte(want), &expected)
+	actualJSON, _ := json.Marshal(actual)
+	expectedJSON, _ := json.Marshal(expected)
+	if string(actualJSON) != string(expectedJSON) {
+		t.Errorf("body=%s, want=%s", actualJSON, expectedJSON)
 	}
 }
 

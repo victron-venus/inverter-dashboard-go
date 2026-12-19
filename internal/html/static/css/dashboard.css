@@ -12,7 +12,7 @@ body { background: var(--bg-dark); color: var(--text); font-family: 'Segoe UI', 
 .stat-value { font-size: 1.6rem; font-weight: 700; line-height: 1; }
 .stat-label { font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase; }
 .stat-sub { font-size: 0.75rem; color: var(--text-dim); margin-top: 2px; }
-.toggle-btn { cursor: pointer; padding: 2px 6px; border-radius: 4px; font-size: 0.45rem; font-weight: 600; border: 1px solid var(--border); transition: all 0.15s; display: inline-block; margin: 1px; }
+.toggle-btn { cursor: pointer; padding: 2px 6px; border-radius: 4px; font-size: 0.45rem; font-weight: 600; border: 1px solid var(--border); transition: all 0.15s; display: inline-block; margin: 1px; background: transparent; color: inherit; font-family: inherit; }
 .toggle-btn.on { background: #2e7d32; border-color: #4caf50; color: #fff; }
 .toggle-btn.off { background: #1a1a1a; color: #555; }
 .toggle-btn.update { background: #1565c0; border-color: #1976d2; color: #fff; }

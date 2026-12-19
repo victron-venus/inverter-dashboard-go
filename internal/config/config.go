@@ -260,7 +260,8 @@ func Load(configPath string) (*Config, error) {
 	// Parse Home Assistant secrets from python file if present
 
 	gatewayEnabled := envBool("GATEWAY_ENABLED", false)
-	mqttHostDefault := "192.168.160.150"
+	// Legacy LAN default for the Cerbo MQTT broker.
+	mqttHostDefault := "192.168.160.150" // NOSONAR(S1313)
 	mqttPortDefault := 1883
 	if gatewayEnabled {
 		// When GATEWAY_ENABLED without explicit MQTT_HOST, default to IGW-only
@@ -315,6 +316,29 @@ func Load(configPath string) (*Config, error) {
 	return cfg, nil
 }
 
+// yamlFilteredEntities mirrors the filtered_entities YAML block.
+type yamlFilteredEntities struct {
+	Covers       []string `yaml:"covers"`
+	MediaPlayers []string `yaml:"media_players"`
+	Scenes       []string `yaml:"scenes"`
+	Numbers      []string `yaml:"numbers"`
+	Sensors      []string `yaml:"sensors"`
+	Weather      string   `yaml:"weather"`
+}
+
+// yamlHomeAssistant mirrors the homeassistant YAML block.
+type yamlHomeAssistant struct {
+	URL                 string                 `yaml:"url"`
+	Token               string                 `yaml:"token"`
+	DirectControls      *bool                  `yaml:"direct_controls"`
+	PollIntervalSeconds float64                `yaml:"poll_interval_seconds"`
+	BooleanEntities     map[string]interface{} `yaml:"boolean_entities"`
+	SwitchEntities      yaml.Node              `yaml:"switch_entities"`
+	ApplianceEntities   map[string]string      `yaml:"appliance_entities"`
+	VueSensors          map[string]string      `yaml:"vue_sensors"`
+	FilteredEntities    *yamlFilteredEntities  `yaml:"filtered_entities"`
+}
+
 // loadConfigYAML loads HomeAssistant configuration from config.yaml
 func loadConfigYAML(cfg *Config) error {
 	const yamlFile = "config.yaml"
@@ -349,28 +373,11 @@ func loadConfigYAML(cfg *Config) error {
 		EVChargerInstance *int   `yaml:"evcharger_instance"`
 	}
 	type yamlTop struct {
-		MQTT          *yamlMQTT    `yaml:"mqtt"`
-		Web           *yamlWeb     `yaml:"web"`
-		Cerbo         *yamlCerbo   `yaml:"cerbo"`
-		Gateway       *yamlGateway `yaml:"gateway"`
-		HomeAssistant *struct {
-			URL                 string                 `yaml:"url"`
-			Token               string                 `yaml:"token"`
-			DirectControls      *bool                  `yaml:"direct_controls"`
-			PollIntervalSeconds float64                `yaml:"poll_interval_seconds"`
-			BooleanEntities     map[string]interface{} `yaml:"boolean_entities"`
-			SwitchEntities      yaml.Node              `yaml:"switch_entities"`
-			ApplianceEntities   map[string]string      `yaml:"appliance_entities"`
-			VueSensors          map[string]string      `yaml:"vue_sensors"`
-			FilteredEntities    *struct {
-				Covers       []string `yaml:"covers"`
-				MediaPlayers []string `yaml:"media_players"`
-				Scenes       []string `yaml:"scenes"`
-				Numbers      []string `yaml:"numbers"`
-				Sensors      []string `yaml:"sensors"`
-				Weather      string   `yaml:"weather"`
-			} `yaml:"filtered_entities"`
-		} `yaml:"homeassistant"`
+		MQTT          *yamlMQTT          `yaml:"mqtt"`
+		Web           *yamlWeb           `yaml:"web"`
+		Cerbo         *yamlCerbo         `yaml:"cerbo"`
+		Gateway       *yamlGateway       `yaml:"gateway"`
+		HomeAssistant *yamlHomeAssistant `yaml:"homeassistant"`
 	}
 
 	var top yamlTop

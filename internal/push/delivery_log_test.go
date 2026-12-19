@@ -63,26 +63,35 @@ func TestSenderReportsOnlySanitizedAttemptOutcome(t *testing.T) {
 		{"other", 0, errors.New(secret), "other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, d, item := queuedDispatcher(t)
-			var output bytes.Buffer
-			d.logger = slog.New(slog.NewJSONHandler(&output, nil))
-			d.client = testHTTPClient(func(*http.Request) (*http.Response, error) {
-				if tc.err != nil {
-					return nil, &url.Error{Op: "Post", URL: "https://fcm.googleapis.com/" + secret, Err: tc.err}
-				}
-				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(secret)), Header: http.Header{"Location": []string{"https://example.org/" + secret}}}, nil
-			})
-			d.deliver(item, time.Now())
-			record := capturedAttempt(t, output.Bytes())
-			if record["kind"] != "native" || record["attempt"] != float64(1) || record["http_status"] != float64(tc.status) || record["error_category"] != tc.category {
-				t.Fatal("incorrect outcome", record)
-			}
-			for _, forbidden := range []string{secret, "fcm.googleapis.com", "private source body", item.ID, item.SubscriptionID, "vapid "} {
-				if strings.Contains(output.String(), forbidden) {
-					t.Fatal("attempt log exposed sensitive context")
-				}
-			}
+			runSanitizedAttemptOutcomeCase(t, tc.status, tc.err, tc.category, secret)
 		})
+	}
+}
+
+func attemptOutcomeClient(status int, err error, secret string) testHTTPClient {
+	return testHTTPClient(func(*http.Request) (*http.Response, error) {
+		if err != nil {
+			return nil, &url.Error{Op: "Post", URL: "https://fcm.googleapis.com/" + secret, Err: err}
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(secret)), Header: http.Header{"Location": []string{"https://example.org/" + secret}}}, nil
+	})
+}
+
+func runSanitizedAttemptOutcomeCase(t *testing.T, status int, err error, category, secret string) {
+	t.Helper()
+	_, d, item := queuedDispatcher(t)
+	var output bytes.Buffer
+	d.logger = slog.New(slog.NewJSONHandler(&output, nil))
+	d.client = attemptOutcomeClient(status, err, secret)
+	d.deliver(item, time.Now())
+	record := capturedAttempt(t, output.Bytes())
+	if record["kind"] != "native" || record["attempt"] != float64(1) || record["http_status"] != float64(status) || record["error_category"] != category {
+		t.Fatal("incorrect outcome", record)
+	}
+	for _, forbidden := range []string{secret, "fcm.googleapis.com", "private source body", item.ID, item.SubscriptionID, "vapid "} {
+		if strings.Contains(output.String(), forbidden) {
+			t.Fatal("attempt log exposed sensitive context")
+		}
 	}
 }
 

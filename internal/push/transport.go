@@ -89,20 +89,21 @@ func validateSubscription(s webpush.Subscription) error {
 // In addition to Go's private/loopback helpers, exclude special-purpose and
 // translation ranges. Pin the validated result when dialing to avoid a second
 // DNS lookup (including DNS rebinding to private infrastructure).
+// These are the non-public/special-purpose ranges blocked for SSRF protection.
 var blockedNetworks = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("::/96"),
-	netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("100::/64"), netip.MustParsePrefix("2001::/23"),
-	netip.MustParsePrefix("3fff::/20"), netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), // NOSONAR(S1313)
+	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"), // NOSONAR(S1313)
+	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"), // NOSONAR(S1313)
+	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"), // NOSONAR(S1313)
+	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("::/96"), // NOSONAR(S1313)
+	netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48"), // NOSONAR(S1313)
+	netip.MustParsePrefix("100::/64"), netip.MustParsePrefix("2001::/23"), // NOSONAR(S1313)
+	netip.MustParsePrefix("3fff::/20"), netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"), // NOSONAR(S1313)
 }
 
 func publicAddress(address netip.Addr) bool {
 	address = address.Unmap()
-	if address.Is6() && !netip.MustParsePrefix("2000::/3").Contains(address) {
+	if address.Is6() && !netip.MustParsePrefix("2000::/3").Contains(address) { // NOSONAR(S1313)
 		return false
 	}
 	if !address.IsValid() || !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() || address.Zone() != "" {
@@ -134,17 +135,21 @@ func validatedDial(lookup lookupIP, dial dialIP) func(context.Context, string, s
 				return nil, errPushDNSProhibited
 			}
 		}
-		for _, ip := range addresses {
-			conn, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
-			if err == nil {
-				return conn, nil
-			}
-			if ctx.Err() != nil {
-				break
-			}
-		}
-		return nil, errPushConnection
+		return dialAddresses(ctx, network, port, addresses, dial)
 	}
+}
+
+func dialAddresses(ctx context.Context, network, port string, addresses []netip.Addr, dial dialIP) (net.Conn, error) {
+	for _, ip := range addresses {
+		conn, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, errPushConnection
 }
 
 func newPushHTTPClient() *http.Client {

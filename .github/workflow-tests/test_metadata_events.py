@@ -21,57 +21,84 @@ def definition(path):
     return yaml.load((ROOT / path).read_text(), Loader=yaml.BaseLoader)  # nosec B506
 
 
-def evaluate(expression, context):
-    """Interpret the small expression subset used here; reject unknown syntax."""
+def resolve_value(match, context):
+    """Resolve one dotted GitHub expression against the event context."""
+    values = [context]
+    for field in match.group().split("."):
+        values = (
+            [item for value in values for item in value]
+            if field == "*"
+            else [v.get(field, "") if isinstance(v, dict) else "" for v in values]
+        )
+    return repr(values if ".*." in match.group() else values[0])
+
+
+def normalize_expression(expression, context):
+    """Translate the GitHub expression subset into Python syntax."""
     expression = expression.removeprefix("${{").removesuffix("}}")
-
-    def value(match):
-        values = [context]
-        for field in match.group().split("."):
-            values = (
-                [item for value in values for item in value]
-                if field == "*"
-                else [v.get(field, "") if isinstance(v, dict) else "" for v in values]
-            )
-        return repr(values if ".*." in match.group() else values[0])
-
-    expression = re.sub(r"\b(?:github|inputs)(?:\.[\w*-]+)+", value, expression)
+    expression = re.sub(
+        r"\b(?:github|inputs)(?:\.[\w*-]+)+",
+        lambda match: resolve_value(match, context),
+        expression,
+    )
     expression = expression.replace("&&", " and ").replace("||", " or ")
     expression = re.sub(r"!(?!=)", " not ", expression)
-    expression = re.sub(r"\bnull\b", "None", expression)
+    return re.sub(r"\bnull\b", "None", expression)
 
-    def visit(node):
-        if isinstance(node, ast.Constant):
-            return node.value
-        if isinstance(node, (ast.Dict, ast.List)):
-            return ast.literal_eval(node)
-        if isinstance(node, ast.BoolOp):
-            result = visit(node.values[0])
-            for child in node.values[1:]:
-                if isinstance(node.op, ast.And):
-                    result = visit(child) if result else result
-                else:
-                    result = result if result else visit(child)
-            return result
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            return not visit(node.operand)
-        if isinstance(node, ast.Compare) and len(node.ops) == 1:
-            left, right = visit(node.left), visit(node.comparators[0])
-            if isinstance(node.ops[0], ast.Eq):
-                return left == right
-            if isinstance(node.ops[0], ast.NotEq):
-                return left != right
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            args = [visit(arg) for arg in node.args]
-            if node.func.id == "fromJSON" and len(args) == 1:
-                return json.loads(args[0])
-            if node.func.id == "contains" and len(args) == 2:
-                return args[1] in args[0]
-            if node.func.id == "format" and args:
-                return args[0].format(*args[1:])
-        raise AssertionError(f"Unsupported metadata expression: {expression}")
 
-    return visit(ast.parse("(" + expression.strip() + ")", mode="eval").body)
+def evaluate_boolop(node, expression):
+    result = evaluate_node(node.values[0], expression)
+    for child in node.values[1:]:
+        if isinstance(node.op, ast.And):
+            if not result:
+                return result
+            result = evaluate_node(child, expression)
+        elif not result:
+            result = evaluate_node(child, expression)
+    return result
+
+
+def evaluate_compare(node, expression):
+    left = evaluate_node(node.left, expression)
+    right = evaluate_node(node.comparators[0], expression)
+    if isinstance(node.ops[0], ast.Eq):
+        return left == right
+    if isinstance(node.ops[0], ast.NotEq):
+        return left != right
+    raise AssertionError(f"Unsupported metadata expression: {expression}")
+
+
+def evaluate_call(node, expression):
+    args = [evaluate_node(arg, expression) for arg in node.args]
+    if node.func.id == "fromJSON" and len(args) == 1:
+        return json.loads(args[0])
+    if node.func.id == "contains" and len(args) == 2:
+        return args[1] in args[0]
+    if node.func.id == "format" and args:
+        return args[0].format(*args[1:])
+    raise AssertionError(f"Unsupported metadata expression: {expression}")
+
+
+def evaluate_node(node, expression):
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, (ast.Dict, ast.List)):
+        return ast.literal_eval(node)
+    if isinstance(node, ast.BoolOp):
+        return evaluate_boolop(node, expression)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return not evaluate_node(node.operand, expression)
+    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        return evaluate_compare(node, expression)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return evaluate_call(node, expression)
+    raise AssertionError(f"Unsupported metadata expression: {expression}")
+
+
+def evaluate(expression, context):
+    """Interpret the small expression subset used here; reject unknown syntax."""
+    expression = normalize_expression(expression, context)
+    return evaluate_node(ast.parse("(" + expression.strip() + ")", mode="eval").body, expression)
 
 
 def context(action="opened", changes=None, run="10", event="pull_request_target"):

@@ -1,8 +1,8 @@
 # Deploy inverter-dashboard-go on k3s
 
 These manifests are installation examples, not a record of the current cluster.
-The `mp` node selector, `traefik-mp` ingress class, hostnames and `latest` image
-must be reviewed for the target environment. The repository does not provision
+The `mp` node selector, `traefik-mp` ingress class, hostnames and pinned release
+image tag must be reviewed for the target environment. The repository does not provision
 the ingress controller, DNS, certificates or private configuration.
 
 ## Prepare a private deployment
@@ -31,7 +31,7 @@ the gateway connection; it does not authenticate dashboard clients. See
 
 Select a verified release image before applying. Follow
 [release operations](../../docs/release-workflow.md) to import the published,
-checksum-verified OCI archive without rebuilding it. Replace `newTag: latest` in
+checksum-verified OCI archive without rebuilding it. Replace `newTag: 1.9.19` in
 its private kustomization with the exact registry digest, for example:
 
 ```yaml

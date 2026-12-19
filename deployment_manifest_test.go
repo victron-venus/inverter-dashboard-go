@@ -27,24 +27,7 @@ func TestK3SBasePreservesOperatorSecrets(t *testing.T) {
 		t.Fatal("public base must declare workloads without generating credentials")
 	}
 	for _, resource := range base.Resources {
-		data, err := os.ReadFile(filepath.Join(root, resource))
-		if err != nil {
-			t.Fatal(err)
-		}
-		decoder := yaml.NewDecoder(strings.NewReader(string(data)))
-		for {
-			var document struct {
-				Kind string `yaml:"kind"`
-			}
-			if err := decoder.Decode(&document); err == io.EOF {
-				break
-			} else if err != nil {
-				t.Fatalf("%s: %v", resource, err)
-			}
-			if document.Kind == "Secret" {
-				t.Fatalf("public base includes %s; applying it can overwrite operator credentials", resource)
-			}
-		}
+		assertResourceHasNoSecrets(t, root, resource)
 	}
 	data, err = os.ReadFile(filepath.Join(root, "03-deployment.yaml"))
 	if err != nil {
@@ -53,6 +36,28 @@ func TestK3SBasePreservesOperatorSecrets(t *testing.T) {
 	for _, name := range []string{"inverter-dashboard-go-gateway", "inverter-dashboard-go-config"} {
 		if !strings.Contains(string(data), name) {
 			t.Fatalf("operator-managed Secret reference %q was removed", name)
+		}
+	}
+}
+
+func assertResourceHasNoSecrets(t *testing.T, root, resource string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, resource))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
+	for {
+		var document struct {
+			Kind string `yaml:"kind"`
+		}
+		if err := decoder.Decode(&document); err == io.EOF {
+			return
+		} else if err != nil {
+			t.Fatalf("%s: %v", resource, err)
+		}
+		if document.Kind == "Secret" {
+			t.Fatalf("public base includes %s; applying it can overwrite operator credentials", resource)
 		}
 	}
 }

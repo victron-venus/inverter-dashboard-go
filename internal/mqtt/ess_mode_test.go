@@ -25,6 +25,46 @@ func (b *essRecordingBroker) Publish(topic string, qos byte, retained bool, payl
 
 const essSelectionStatus = `{"ess_mode":{"selection_supported":true,"selected":"external_control","vebus_mode":3,"request_id":"previous","error":"","mode_name":"External control"},"dry_run":false,"ess_mode_observed_at":99999999999,"ess_mode_controls_available":true}`
 
+func applyESSSelectionScenario(c *Client, reason string) {
+	switch reason {
+	case "retained":
+		c.onStateMessage(nil, &retainedESSMessage{&fakeMessage{topic: "inverter/state", payload: []byte(essSelectionStatus)}})
+	case "stale":
+		at := float64(time.Now().Add(-31*time.Second).UnixMilli()) / 1000
+		c.state.ESSModeObservedAt = &at
+	case "future":
+		at := float64(time.Now().Add(time.Minute).UnixMilli()) / 1000
+		c.state.ESSModeObservedAt = &at
+	case "dry":
+		v := true
+		c.state.DryRun = &v
+	case "unknown":
+		c.state.DryRun = nil
+	case "unsupported":
+		c.state.ESSMode.SelectionSupported = false
+	case "cleared":
+		c.invalidateCerbo()
+	}
+}
+
+func assertESSSelectionOutcome(t *testing.T, reason string, err error, c *Client, broker *essRecordingBroker) {
+	t.Helper()
+	if (err == nil) != (reason == "live") {
+		t.Fatalf("selection %s error=%v", reason, err)
+	}
+	if reason != "live" && len(broker.writes) != 0 {
+		t.Fatal("rejected ESS command reached broker")
+	}
+	if reason == "live" {
+		if got := c.GetState().ESSMode; got.Selected != "external_control" || got.RequestID != "previous" {
+			t.Fatal("optimistic ESS acknowledgement")
+		}
+	}
+	if reason == "retained" && c.GetState().ESSModeObservedAt != nil {
+		t.Fatal("retained/forged timestamp authorized write")
+	}
+}
+
 func TestESSSelectionRequiresLiveSupportedTelemetry(t *testing.T) {
 	for _, reason := range []string{"live", "retained", "stale", "future", "dry", "unknown", "unsupported", "cleared"} {
 		t.Run(reason, func(t *testing.T) {
@@ -32,41 +72,10 @@ func TestESSSelectionRequiresLiveSupportedTelemetry(t *testing.T) {
 			broker := &essRecordingBroker{}
 			c.client = broker
 			controllerMessage(c, essSelectionStatus)
-			switch reason {
-			case "retained":
-				c.onStateMessage(nil, &retainedESSMessage{&fakeMessage{topic: "inverter/state", payload: []byte(essSelectionStatus)}})
-			case "stale":
-				at := float64(time.Now().Add(-31*time.Second).UnixMilli()) / 1000
-				c.state.ESSModeObservedAt = &at
-			case "future":
-				at := float64(time.Now().Add(time.Minute).UnixMilli()) / 1000
-				c.state.ESSModeObservedAt = &at
-			case "dry":
-				v := true
-				c.state.DryRun = &v
-			case "unknown":
-				c.state.DryRun = nil
-			case "unsupported":
-				c.state.ESSMode.SelectionSupported = false
-			case "cleared":
-				c.invalidateCerbo()
-			}
+			applyESSSelectionScenario(c, reason)
 			body := map[string]interface{}{"mode": "off", "request_id": "new-request"}
 			err := c.PublishCommand("set_ess_mode", body)
-			if (err == nil) != (reason == "live") {
-				t.Fatalf("selection %s error=%v", reason, err)
-			}
-			if reason != "live" && len(broker.writes) != 0 {
-				t.Fatal("rejected ESS command reached broker")
-			}
-			if reason == "live" {
-				if got := c.GetState().ESSMode; got.Selected != "external_control" || got.RequestID != "previous" {
-					t.Fatal("optimistic ESS acknowledgement")
-				}
-			}
-			if reason == "retained" && c.GetState().ESSModeObservedAt != nil {
-				t.Fatal("retained/forged timestamp authorized write")
-			}
+			assertESSSelectionOutcome(t, reason, err, c, broker)
 		})
 	}
 }
