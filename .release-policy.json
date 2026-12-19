@@ -57,7 +57,7 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "16fa162d45e3aabd4dc8b2be1a0b968d35ee9b51",
+    "toolkit_revision": "24b1ed823e9a5cb27ecd8e6bd6e57a1c488ff465",
     "required_build_receipts": [
       "release-inputs-container.json",
       "release-inputs-linux-amd64.json",
@@ -70,9 +70,9 @@
   },
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
-  "toolkit_revision": "16fa162d45e3aabd4dc8b2be1a0b968d35ee9b51",
+  "toolkit_revision": "24b1ed823e9a5cb27ecd8e6bd6e57a1c488ff465",
   "fuzzing": {
-    "toolkit_ref": "16fa162d45e3aabd4dc8b2be1a0b968d35ee9b51"
+    "toolkit_ref": "24b1ed823e9a5cb27ecd8e6bd6e57a1c488ff465"
   },
   "change_scope": {
     "documentation_paths": [
