@@ -95,32 +95,41 @@ func TestSenderDeletedSubscriptionCancelsInFlight(t *testing.T) {
 func TestSenderTerminalRemovalAndBoundedRetry(t *testing.T) {
 	for _, status := range []int{404, 410, 400, 429, 503} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			s, d, item := queuedDispatcher(t)
-			calls := 0
-			d.client = testHTTPClient(func(*http.Request) (*http.Response, error) {
-				calls++
-				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(""))}, nil
-			})
-			for i := 0; i < 3; i++ {
-				d.deliver(item, time.Now())
-				items := d.pending(time.Now().Add(20 * time.Second))
-				if len(items) == 0 {
-					break
-				}
-				item = items[0]
-			}
-			expected := 1
-			if status == 429 || status == 503 {
-				expected = 3
-			}
-			if calls != expected || queueSize(s) != 0 {
-				t.Fatal(calls, queueSize(s))
-			}
-			_, exists := s.SubscriptionStatus("https://fcm.googleapis.com/fcm/send/example")
-			if exists == (status == 404 || status == 410) {
-				t.Fatal("terminal subscription policy")
-			}
+			runTerminalRemovalAndBoundedRetryCase(t, status)
 		})
+	}
+}
+
+func terminalRetryExpectedCalls(status int) int {
+	if status == 429 || status == 503 {
+		return 3
+	}
+	return 1
+}
+
+func runTerminalRemovalAndBoundedRetryCase(t *testing.T, status int) {
+	t.Helper()
+	s, d, item := queuedDispatcher(t)
+	calls := 0
+	d.client = testHTTPClient(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	for i := 0; i < 3; i++ {
+		d.deliver(item, time.Now())
+		items := d.pending(time.Now().Add(20 * time.Second))
+		if len(items) == 0 {
+			break
+		}
+		item = items[0]
+	}
+	expected := terminalRetryExpectedCalls(status)
+	if calls != expected || queueSize(s) != 0 {
+		t.Fatal(calls, queueSize(s))
+	}
+	_, exists := s.SubscriptionStatus("https://fcm.googleapis.com/fcm/send/example")
+	if exists == (status == 404 || status == 410) {
+		t.Fatal("terminal subscription policy")
 	}
 }
 

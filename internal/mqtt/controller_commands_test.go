@@ -25,6 +25,53 @@ func (b *overrideBroker) Publish(topic string, qos byte, retained bool, payload 
 	return token
 }
 
+func applyOverrideScenario(c *Client, reason string) any {
+	var value any = 42
+	if reason == "stop" {
+		value = nil
+	}
+	switch reason {
+	case "retained":
+		c.onStateMessage(nil, &retainedESSMessage{&fakeMessage{payload: []byte(overrideStatus)}})
+	case "stale", "future":
+		offset := -31 * time.Second
+		if reason == "future" {
+			offset = time.Minute
+		}
+		at := float64(time.Now().Add(offset).UnixMilli()) / 1000
+		c.state.SetpointOverrideObservedAt = &at
+	case "unsupported":
+		controllerMessage(c, `{"setpoint_override":{"value":null}}`)
+	}
+	return value
+}
+
+func overrideWriteCallback(c *Client, reason string, value any) func() {
+	return func() {
+		if reason == "sourcechange" {
+			c.mqttSession.Add(1)
+			return
+		}
+		encoded, _ := json.Marshal(map[string]interface{}{"setpoint_override": map[string]interface{}{"value": value, "request_id": "selection", "last_error": nil}, "dry_run": true})
+		// Publish is under the transport read lock; the source callback is independent.
+		go controllerMessage(c, string(encoded))
+	}
+}
+
+func assertOverrideResult(t *testing.T, reason string, err error, b *overrideBroker) {
+	t.Helper()
+	want := reason == "live" || reason == "stop"
+	if (err == nil) != want {
+		t.Fatalf("error=%v want accepted=%v", err, want)
+	}
+	if !want && reason != "sourcechange" && len(b.writes) != 0 {
+		t.Fatal("rejected command dispatched")
+	}
+	if want && (len(b.writes) != 1 || !strings.HasPrefix(b.writes[0], "inverter/cmd/setpoint_override=")) {
+		t.Fatal("not exactly one native override")
+	}
+}
+
 func TestOverrideFreshnessRetainedAndExactReadback(t *testing.T) {
 	for _, reason := range []string{"live", "stop", "retained", "stale", "future", "unsupported", "sourcechange"} {
 		t.Run(reason, func(t *testing.T) {
@@ -32,44 +79,11 @@ func TestOverrideFreshnessRetainedAndExactReadback(t *testing.T) {
 			b := &overrideBroker{}
 			c.client = b
 			controllerMessage(c, overrideStatus)
-			var value any = 42
-			if reason == "stop" {
-				value = nil
-			}
+			value := applyOverrideScenario(c, reason)
 			body := map[string]interface{}{"value": value, "request_id": "selection"}
-			switch reason {
-			case "retained":
-				c.onStateMessage(nil, &retainedESSMessage{&fakeMessage{payload: []byte(overrideStatus)}})
-			case "stale", "future":
-				offset := -31 * time.Second
-				if reason == "future" {
-					offset = time.Minute
-				}
-				at := float64(time.Now().Add(offset).UnixMilli()) / 1000
-				c.state.SetpointOverrideObservedAt = &at
-			case "unsupported":
-				controllerMessage(c, `{"setpoint_override":{"value":null}}`)
-			}
-			b.onWrite = func() {
-				if reason == "sourcechange" {
-					c.mqttSession.Add(1)
-					return
-				}
-				encoded, _ := json.Marshal(map[string]interface{}{"setpoint_override": map[string]interface{}{"value": value, "request_id": "selection", "last_error": nil}, "dry_run": true})
-				// Publish is under the transport read lock; the source callback is independent.
-				go controllerMessage(c, string(encoded))
-			}
+			b.onWrite = overrideWriteCallback(c, reason, value)
 			err := c.PublishCommand("setpoint_override", body)
-			want := reason == "live" || reason == "stop"
-			if (err == nil) != want {
-				t.Fatalf("error=%v want accepted=%v", err, want)
-			}
-			if !want && reason != "sourcechange" && len(b.writes) != 0 {
-				t.Fatal("rejected command dispatched")
-			}
-			if want && (len(b.writes) != 1 || !strings.HasPrefix(b.writes[0], "inverter/cmd/setpoint_override=")) {
-				t.Fatal("not exactly one native override")
-			}
+			assertOverrideResult(t, reason, err, b)
 		})
 	}
 }
@@ -107,6 +121,20 @@ func TestOverrideTopicRejectsSiblingJSONInjection(t *testing.T) {
 	}
 }
 
+func applyControllerHeaderScenario(c *Client, reason string) {
+	switch reason {
+	case "retained":
+		c.onStateMessage(nil, &retainedESSMessage{&fakeMessage{payload: []byte(`{"booleans":{"no_feed":false},"dry_run":false}`)}})
+	case "stale", "unrelated":
+		c.controllerLiveAt = time.Now().Add(-31 * time.Second)
+	case "future":
+		c.controllerLiveAt = time.Now().Add(time.Minute)
+	}
+	if reason == "unrelated" {
+		send(c, "system/0", "Ac/Grid/L1/Power", 123)
+	}
+}
+
 func TestControllerHeaderFreshnessIsIndependentOfDisplayAndRetainedState(t *testing.T) {
 	for _, reason := range []string{"live", "retained", "stale", "future", "unrelated"} {
 		t.Run(reason, func(t *testing.T) {
@@ -114,18 +142,7 @@ func TestControllerHeaderFreshnessIsIndependentOfDisplayAndRetainedState(t *test
 			b := &essRecordingBroker{}
 			c.client = b
 			controllerMessage(c, `{"booleans":{"no_feed":false},"dry_run":false}`)
-			if reason == "retained" {
-				c.onStateMessage(nil, &retainedESSMessage{&fakeMessage{payload: []byte(`{"booleans":{"no_feed":false},"dry_run":false}`)}})
-			}
-			if reason == "stale" || reason == "unrelated" {
-				c.controllerLiveAt = time.Now().Add(-31 * time.Second)
-			}
-			if reason == "future" {
-				c.controllerLiveAt = time.Now().Add(time.Minute)
-			}
-			if reason == "unrelated" {
-				send(c, "system/0", "Ac/Grid/L1/Power", 123)
-			}
+			applyControllerHeaderScenario(c, reason)
 			if !*c.GetState().InverterAvailable {
 				t.Fatal("display incorrectly cleared at command timeout")
 			}

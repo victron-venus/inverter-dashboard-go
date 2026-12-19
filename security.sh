@@ -85,7 +85,7 @@ echo "📊 Summary:"
 echo "Tools available: $TOOLS_AVAILABLE"
 echo "Tools with issues: $TOOLS_FAILED"
 
-if [ $TOOLS_FAILED -eq 0 ]; then
+if [[ "$TOOLS_FAILED" -eq 0 ]]; then
  echo -e "${GREEN}✅ All security checks passed!${NC}"
  exit 0
 else

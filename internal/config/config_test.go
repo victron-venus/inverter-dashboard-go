@@ -156,21 +156,26 @@ func TestConvertMapToEntitySlice(t *testing.T) {
 	}
 
 	for _, e := range result {
-		switch e.Key {
-		case "home_test":
-			if e.Entity != "switch.test" {
-				t.Errorf("home_test entity = %q, want %q", e.Entity, "switch.test")
-			}
-			if e.Label != "Test Switch" {
-				t.Errorf("home_test label = %q, want %q", e.Label, "Test Switch")
-			}
-			if e.Order != 1 {
-				t.Errorf("home_test order = %d, want %d", e.Order, 1)
-			}
-		case "home_simple":
-			if e.Entity != "switch.simple" {
-				t.Errorf("home_simple entity = %q, want %q", e.Entity, "switch.simple")
-			}
+		assertEntityMatchesExpected(t, e)
+	}
+}
+
+func assertEntityMatchesExpected(t *testing.T, e EntityConfig) {
+	t.Helper()
+	switch e.Key {
+	case "home_test":
+		if e.Entity != "switch.test" {
+			t.Errorf("home_test entity = %q, want %q", e.Entity, "switch.test")
+		}
+		if e.Label != "Test Switch" {
+			t.Errorf("home_test label = %q, want %q", e.Label, "Test Switch")
+		}
+		if e.Order != 1 {
+			t.Errorf("home_test order = %d, want %d", e.Order, 1)
+		}
+	case "home_simple":
+		if e.Entity != "switch.simple" {
+			t.Errorf("home_simple entity = %q, want %q", e.Entity, "switch.simple")
 		}
 	}
 }

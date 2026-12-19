@@ -60,6 +60,50 @@ type platformSlot struct {
 	active        *bool
 }
 
+func applyPlatformField(ps *platformSlot, field string, raw any) {
+	switch field {
+	case "Description":
+		if str, ok := raw.(string); ok {
+			ps.description = strings.TrimSpace(str)
+		}
+	case "DeviceName":
+		if str, ok := raw.(string); ok {
+			ps.deviceName = strings.TrimSpace(str)
+		}
+	case "Service":
+		if str, ok := raw.(string); ok {
+			ps.service = strings.TrimSpace(str)
+		}
+	case "DateTime":
+		ps.dateTime = state.NotificationTime(raw)
+	case "Type":
+		if level, ok := state.NativeNotificationLevel(raw); ok {
+			_, text := raw.(string)
+			ps.pushTypeKnown = !text
+			ps.notifType = int64(level)
+			ps.hasType = true
+		}
+	case "Acknowledged":
+		if b, ok := state.NativeNotificationBool(raw); ok {
+			ps.acknowledged = b
+		}
+	case "Active":
+		if b, ok := state.NativeNotificationBool(raw); ok {
+			ps.active = &b
+		}
+	}
+}
+
+func addPlatformSlotField(byKey map[string]*platformSlot, inst, slot uint32, field string, raw any) {
+	key := fmt.Sprintf("%d-%d", inst, slot)
+	ps, ok := byKey[key]
+	if !ok {
+		ps = &platformSlot{inst: inst, slot: slot}
+		byKey[key] = ps
+	}
+	applyPlatformField(ps, field, raw)
+}
+
 func parsePlatformSlots(m leafMap) (slots []platformSlot, seen bool) {
 	byKey := map[string]*platformSlot{}
 	for k, raw := range m {
@@ -69,43 +113,7 @@ func parsePlatformSlots(m leafMap) (slots []platformSlot, seen bool) {
 			continue
 		}
 		seen = true
-		key := fmt.Sprintf("%d-%d", inst, slot)
-		ps, ok := byKey[key]
-		if !ok {
-			ps = &platformSlot{inst: inst, slot: slot}
-			byKey[key] = ps
-		}
-		switch field {
-		case "Description":
-			if str, ok := raw.(string); ok {
-				ps.description = strings.TrimSpace(str)
-			}
-		case "DeviceName":
-			if str, ok := raw.(string); ok {
-				ps.deviceName = strings.TrimSpace(str)
-			}
-		case "Service":
-			if str, ok := raw.(string); ok {
-				ps.service = strings.TrimSpace(str)
-			}
-		case "DateTime":
-			ps.dateTime = state.NotificationTime(raw)
-		case "Type":
-			if level, ok := state.NativeNotificationLevel(raw); ok {
-				_, text := raw.(string)
-				ps.pushTypeKnown = !text
-				ps.notifType = int64(level)
-				ps.hasType = true
-			}
-		case "Acknowledged":
-			if b, ok := state.NativeNotificationBool(raw); ok {
-				ps.acknowledged = b
-			}
-		case "Active":
-			if b, ok := state.NativeNotificationBool(raw); ok {
-				ps.active = &b
-			}
-		}
+		addPlatformSlotField(byKey, inst, slot, field, raw)
 	}
 	for _, ps := range byKey {
 		slots = append(slots, *ps)

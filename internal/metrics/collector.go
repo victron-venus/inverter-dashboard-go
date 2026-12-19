@@ -18,8 +18,8 @@ type Collector struct {
 	// Active WebSocket clients
 	WebsocketClients prometheus.Gauge
 	// MQTT command buffer stats
-	MqttCmdBufferSize       prometheus.Gauge
-	MqttCmdBufferCapacity   prometheus.Gauge
+	MqttCmdBufferSize        prometheus.Gauge
+	MqttCmdBufferCapacity    prometheus.Gauge
 	MqttCmdBufferUtilization prometheus.Gauge
 }
 
@@ -84,8 +84,8 @@ func (c *Collector) UpdateMqttCmdBuffer(stats map[string]interface{}) {
 	if size, ok := stats["count"].(int); ok {
 		c.MqttCmdBufferSize.Set(float64(size))
 	}
-	if cap, ok := stats["capacity"].(int); ok {
-		c.MqttCmdBufferCapacity.Set(float64(cap))
+	if capacity, ok := stats["capacity"].(int); ok {
+		c.MqttCmdBufferCapacity.Set(float64(capacity))
 	}
 	if util, ok := stats["utilization"].(float64); ok {
 		c.MqttCmdBufferUtilization.Set(util)

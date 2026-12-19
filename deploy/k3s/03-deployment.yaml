@@ -18,7 +18,7 @@ spec:
         kubernetes.io/hostname: mp
       containers:
         - name: dashboard
-          image: alvit/inverter-dashboard-go:latest
+          image: alvit/inverter-dashboard-go:1.9.19
           imagePullPolicy: Always
           # IGW-only: no --mqtt-host/--mqtt-port (do not dial Cerbo).
           args:
@@ -34,8 +34,6 @@ spec:
                 name: inverter-dashboard-go-gateway
                 optional: true
           env:
-            - name: WEB_HOST
-              value: "0.0.0.0"
             # Native IGW HTTPS needs bearer auth, not the old Cloudflare pair.
             # Explicit empty env overrides inherited Secret and mounted YAML values.
             - name: GATEWAY_ACCESS_CLIENT_ID

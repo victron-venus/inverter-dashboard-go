@@ -10,6 +10,8 @@ import (
 // Keep the counter exactly representable by JavaScript clients.
 const maxAdmissionFailures uint64 = 1<<53 - 1
 
+const storageUnavailableReason = "Persistent Web Push storage is unavailable"
+
 type admissionDiagnostics struct {
 	FailureCount        uint64 `json:"failureCount"`
 	LastFailureCategory string `json:"lastFailureCategory"`
@@ -53,14 +55,14 @@ func NewService(cfg Config) *Service {
 	}
 	store, err := OpenStore(cfg.DataDir)
 	if err != nil {
-		s.reason = "Persistent Web Push storage is unavailable"
+		s.reason = storageUnavailableReason
 		return s
 	}
 	s.store = store
 	s.processor = NewProcessor(store)
 	if err = s.processor.Reset("startup", false, time.Now()); err != nil {
 		_ = store.Close()
-		s.reason = "Persistent Web Push storage is unavailable"
+		s.reason = storageUnavailableReason
 		return s
 	}
 	s.dispatcher = newDispatcher(store, cfg.Subject, cfg.Logger)
@@ -116,7 +118,7 @@ func (s *Service) status() map[string]any {
 		if s.reason != "" {
 			reason = s.reason
 		} else {
-			reason = "Persistent Web Push storage is unavailable"
+			reason = storageUnavailableReason
 		}
 	}
 	s.admissionMu.Lock()

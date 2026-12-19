@@ -15,11 +15,12 @@ import (
 )
 
 type Dispatcher struct {
-	store    *Store
-	subject  string
-	client   webpush.HTTPClient
-	logger   *slog.Logger
-	ctx      context.Context
+	store   *Store
+	subject string
+	client  webpush.HTTPClient
+	logger  *slog.Logger
+	// Lifecycle-owned context canceled in Close and awaited via done.
+	ctx      context.Context // NOSONAR(S8242)
 	cancel   context.CancelFunc
 	done     chan struct{}
 	mu       sync.Mutex
@@ -179,14 +180,7 @@ func (d *Dispatcher) deliver(item delivery, now time.Time) {
 
 func (d *Dispatcher) finish(item delivery, status int, transient bool, now time.Time) {
 	_ = d.store.mutate(func(data *diskState) (bool, error) {
-		present := false
-		for _, queued := range data.Queue {
-			if queued.ID == item.ID && queued.Attempts == item.Attempts {
-				present = true
-				break
-			}
-		}
-		if !present {
+		if !queuedItem(data.Queue, item) {
 			return false, nil
 		}
 		if status == http.StatusNotFound || status == http.StatusGone {
@@ -199,20 +193,33 @@ func (d *Dispatcher) finish(item delivery, status int, transient bool, now time.
 				changed = true
 				continue
 			}
-			if queued.ID != item.ID {
-				kept = append(kept, queued)
-				continue
-			}
-			changed = true
-			if transient && queued.Attempts < 2 && queued.Payload.current(now) && (queued.Payload.Kind == "test" || queued.Epoch == data.Epoch) {
-				queued.Attempts++
-				queued.NextAttemptMS = now.Add(time.Duration(queued.Attempts*5) * time.Second).UnixMilli()
-				kept = append(kept, queued)
-			}
+			kept, changed = finishQueued(kept, queued, item, transient, now, data.Epoch, changed)
 		}
 		data.Queue = kept
 		return changed, nil
 	})
+}
+
+func queuedItem(queue []delivery, item delivery) bool {
+	for _, queued := range queue {
+		if queued.ID == item.ID && queued.Attempts == item.Attempts {
+			return true
+		}
+	}
+	return false
+}
+
+func finishQueued(kept []delivery, queued, item delivery, transient bool, now time.Time, epoch string, changed bool) ([]delivery, bool) {
+	if queued.ID != item.ID {
+		return append(kept, queued), changed
+	}
+	changed = true
+	if transient && queued.Attempts < 2 && queued.Payload.current(now) && (queued.Payload.Kind == "test" || queued.Epoch == epoch) {
+		queued.Attempts++
+		queued.NextAttemptMS = now.Add(time.Duration(queued.Attempts*5) * time.Second).UnixMilli()
+		kept = append(kept, queued)
+	}
+	return kept, changed
 }
 
 func validateSubject(subject string) error {

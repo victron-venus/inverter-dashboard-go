@@ -509,16 +509,16 @@ class NativeToolTests(unittest.TestCase):
 
     def test_diagnostic_timer_restores_exact_handler_after_read_failure(self):
         prior = signal.getsignal(signal.SIGALRM)
-        sentinel = Mock()
-        signal.signal(signal.SIGALRM, sentinel)
+        handler = Mock()
+        signal.signal(signal.SIGALRM, handler)
         try:
             response = self.response(b"{}")
             with patch.object(response, "read", side_effect=OSError("fixture")):
                 error = self.rejected_response(response)
             self.assertEqual(error.diagnostic["responseKind"], "unavailable")
-            self.assertIs(signal.getsignal(signal.SIGALRM), sentinel)
+            self.assertIs(signal.getsignal(signal.SIGALRM), handler)
             self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
-            sentinel.assert_not_called()
+            handler.assert_not_called()
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, prior)

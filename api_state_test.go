@@ -63,57 +63,78 @@ func TestHTTPAndWebSocketAgreeOnGatewayTransport(t *testing.T) {
 		if connected {
 			client.ApplyState(&state.State{G3: 42})
 		}
-		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		var socketPayload map[string]interface{}
-		err = conn.ReadJSON(&socketPayload)
-		_ = conn.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
+		socketPayload := readSocketPayload(t, server)
 		httpPayload := getEndpointPayload(t, server, "/api/state")
 		healthPayload := getEndpointPayload(t, server, "/health")
-		for endpoint, payload := range map[string]map[string]interface{}{"WebSocket": socketPayload, "/api/state": httpPayload} {
-			got, err := json.Marshal(payload["notifications"])
-			if err != nil {
-				t.Fatal(err)
-			}
-			var decoded []state.Notification
-			if err := json.Unmarshal(got, &decoded); err != nil || !reflect.DeepEqual(decoded, notifications) {
-				t.Errorf("%s replaced event time during reconnect: %s (error %v)", endpoint, got, err)
-			}
-		}
-		for endpoint, payload := range map[string]map[string]interface{}{
+		assertNotificationsPreserved(t, socketPayload, httpPayload, notifications)
+		assertTransportFlags(t, connected, map[string]map[string]interface{}{
 			"WebSocket": socketPayload, "/api/state": httpPayload, "/health": healthPayload,
+		})
+		assertGatewayHealthAndTelemetry(t, connected, httpPayload, socketPayload, healthPayload)
+	}
+}
+
+func readSocketPayload(t *testing.T, server *httptest.Server) map[string]interface{} {
+	t.Helper()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var socketPayload map[string]interface{}
+	err = conn.ReadJSON(&socketPayload)
+	_ = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return socketPayload
+}
+
+func assertNotificationsPreserved(t *testing.T, socketPayload, httpPayload map[string]interface{}, notifications []state.Notification) {
+	t.Helper()
+	for endpoint, payload := range map[string]map[string]interface{}{"WebSocket": socketPayload, "/api/state": httpPayload} {
+		got, err := json.Marshal(payload["notifications"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded []state.Notification
+		if err := json.Unmarshal(got, &decoded); err != nil || !reflect.DeepEqual(decoded, notifications) {
+			t.Errorf("%s replaced event time during reconnect: %s (error %v)", endpoint, got, err)
+		}
+	}
+}
+
+func assertTransportFlags(t *testing.T, connected bool, payloads map[string]map[string]interface{}) {
+	t.Helper()
+	for endpoint, payload := range payloads {
+		for key, want := range map[string]interface{}{
+			"data_source": "igw", "mqtt_connected": false,
+			"gateway_connected": connected, "native_connected": connected,
 		} {
-			for key, want := range map[string]interface{}{
-				"data_source": "igw", "mqtt_connected": false,
-				"gateway_connected": connected, "native_connected": connected,
-			} {
-				if payload[key] != want {
-					t.Errorf("%s %s = %v, want %v", endpoint, key, payload[key], want)
-				}
+			if payload[key] != want {
+				t.Errorf("%s %s = %v, want %v", endpoint, key, payload[key], want)
 			}
 		}
-		wantHealth, wantQuality := "degraded", "stale"
-		if connected {
-			wantHealth, wantQuality = "ok", "live"
-		}
-		if healthPayload["status"] != wantHealth {
-			t.Errorf("IGW health = %v, want %s", healthPayload["status"], wantHealth)
-		}
-		if !reflect.DeepEqual(httpPayload["telemetry"], socketPayload["telemetry"]) {
-			t.Error("HTTP and WebSocket disagree on telemetry freshness")
-		}
-		telemetry, ok := httpPayload["telemetry"].(map[string]interface{})
-		if !ok || telemetry["quality"] != wantQuality || telemetry["source"] != "igw" || telemetry["timestamp_source"] != "local_receipt" {
-			t.Errorf("incorrect IGW telemetry: %v", telemetry)
-		}
+	}
+}
+
+func assertGatewayHealthAndTelemetry(t *testing.T, connected bool, httpPayload, socketPayload, healthPayload map[string]interface{}) {
+	t.Helper()
+	wantHealth, wantQuality := "degraded", "stale"
+	if connected {
+		wantHealth, wantQuality = "ok", "live"
+	}
+	if healthPayload["status"] != wantHealth {
+		t.Errorf("IGW health = %v, want %s", healthPayload["status"], wantHealth)
+	}
+	if !reflect.DeepEqual(httpPayload["telemetry"], socketPayload["telemetry"]) {
+		t.Error("HTTP and WebSocket disagree on telemetry freshness")
+	}
+	telemetry, ok := httpPayload["telemetry"].(map[string]interface{})
+	if !ok || telemetry["quality"] != wantQuality || telemetry["source"] != "igw" || telemetry["timestamp_source"] != "local_receipt" {
+		t.Errorf("incorrect IGW telemetry: %v", telemetry)
 	}
 }
 

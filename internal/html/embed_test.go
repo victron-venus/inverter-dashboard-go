@@ -74,7 +74,7 @@ func TestVueUISourceReceipt(t *testing.T) {
 			return err
 		}
 		name := strings.TrimPrefix(path, "vue-ui/")
-		if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != receipt.SHA256[name] {
+		if fmt.Sprintf("%x", sha256.Sum256(data)) != receipt.SHA256[name] {
 			t.Errorf("embedded asset %s does not match its source receipt", name)
 		}
 		delete(receipt.SHA256, name)

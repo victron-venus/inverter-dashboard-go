@@ -58,107 +58,151 @@ func (c *Client) notificationPush(generation uint64, retained bool) {
 	c.observePush("mqtt", generation, push.Observation{Notifications: nativePushNotifications(notifications), Retained: retained})
 }
 
+const acPowerPath = "Ac/Power"
+
 // NativePushSamples reads only actual source leaves. For MQTT, changed identifies
 // exactly the leaf received now; other cached leaves cannot refresh a baseline.
 // Empty changed means one successful complete gateway snapshot.
 func NativePushSamples(all map[string]map[string]interface{}, o CerboOptions, changed string) []state.PushSample {
-	samples := []state.PushSample{}
-	add := func(kind, id, leaf string, value interface{}, enabled bool, minimum, maximum float64) {
-		if changed != "" && changed != id+"/"+leaf && changed != id+"/Connected" {
-			return
-		}
-		sample := state.PushSample{Kind: kind, ID: id}
-		// Connected metadata only invalidates; it is not a new measurement.
-		if enabled && (changed == "" || changed == id+"/"+leaf) {
-			if n, ok := number(value); ok && n >= minimum && n <= maximum {
-				if kind != "pump" && kind != "valve" || n == 0 || n == 1 {
-					sample.Value = &n
-				}
-			}
-		}
-		samples = append(samples, sample)
+	f := &pushSampleFilter{changed: changed, samples: []state.PushSample{}}
+	f.addPumpValve(all, "pump", o.PumpInstance)
+	f.addPumpValve(all, "valve", o.ValveInstance)
+	f.addEvCharger(all, o)
+	f.addSOC(all)
+	if strings.HasSuffix(changed, "/Dc/Battery/Instance") {
+		f.samples = append(f.samples, state.PushSample{Kind: "soc", ID: "battery/selection"})
 	}
-	for _, entry := range []struct {
-		kind     string
-		instance int
-	}{{"pump", o.PumpInstance}, {"valve", o.ValveInstance}} {
-		id := "pump/" + strconv.Itoa(entry.instance)
-		d := leaves{}
-		for path, value := range all["pump"] {
-			if strings.HasPrefix(path, strconv.Itoa(entry.instance)+"/") {
-				d[strings.TrimPrefix(path, strconv.Itoa(entry.instance)+"/")] = value
-			}
-		}
-		leaf := "State"
-		if _, exists := d[leaf]; !exists {
-			leaf = "Status"
-		}
-		add(entry.kind, id, leaf, d[leaf], d.enabled(), 0, 1)
+	// A disconnect cannot leave the previous selected-device baseline alive.
+	f.addConnectedInvalidations()
+	return f.samples
+}
+
+type pushSampleFilter struct {
+	changed string
+	samples []state.PushSample
+}
+
+func (f *pushSampleFilter) add(kind, id, leaf string, value interface{}, enabled bool, minimum, maximum float64) {
+	if f.changed != "" && f.changed != id+"/"+leaf && f.changed != id+"/Connected" {
+		return
 	}
+	sample := state.PushSample{Kind: kind, ID: id}
+	// Connected metadata only invalidates; it is not a new measurement.
+	if enabled && (f.changed == "" || f.changed == id+"/"+leaf) {
+		sample.Value = pushSampleValue(kind, value, minimum, maximum)
+	}
+	f.samples = append(f.samples, sample)
+}
+
+func pushSampleValue(kind string, value interface{}, minimum, maximum float64) *float64 {
+	n, ok := number(value)
+	if !ok || n < minimum || n > maximum {
+		return nil
+	}
+	if (kind == "pump" || kind == "valve") && n != 0 && n != 1 {
+		return nil
+	}
+	return &n
+}
+
+func (f *pushSampleFilter) addPumpValve(all map[string]map[string]interface{}, kind string, instance int) {
+	id := "pump/" + strconv.Itoa(instance)
+	prefix := strconv.Itoa(instance) + "/"
+	d := leaves{}
+	for path, value := range all["pump"] {
+		if strings.HasPrefix(path, prefix) {
+			d[strings.TrimPrefix(path, prefix)] = value
+		}
+	}
+	leaf := "State"
+	if _, exists := d[leaf]; !exists {
+		leaf = "Status"
+	}
+	f.add(kind, id, leaf, d[leaf], d.enabled(), 0, 1)
+}
+
+func (f *pushSampleFilter) addEvCharger(all map[string]map[string]interface{}, o CerboOptions) {
 	chargers := devices(all, "evcharger")
-	chargerID := strconv.Itoa(o.EVChargerInstance)
-	if o.EVChargerInstance < 0 {
-		chargerID = ""
-		for _, id := range sortedStringKeys(chargers) {
-			if _, ok := chargers[id].num("Ac/Power"); ok {
-				chargerID = id
-				break
-			}
+	chargerID := evChargerID(chargers, o.EVChargerInstance)
+	if chargerID == "" {
+		return
+	}
+	d := chargers[chargerID]
+	f.add("ev", "evcharger/"+chargerID, acPowerPath, d[acPowerPath], d != nil, 0, 1e9)
+}
+
+func evChargerID(chargers map[string]leaves, configured int) string {
+	if configured >= 0 {
+		return strconv.Itoa(configured)
+	}
+	for _, id := range sortedStringKeys(chargers) {
+		if _, ok := chargers[id].num(acPowerPath); ok {
+			return id
 		}
 	}
-	if chargerID != "" {
-		d := chargers[chargerID]
-		add("ev", "evcharger/"+chargerID, "Ac/Power", d["Ac/Power"], d != nil, 0, 1e9)
-	}
-	// System SoC is authoritative when exposed. Otherwise use one native battery;
-	// changing selected identity starts a separate baseline automatically.
+	return ""
+}
+
+// System SoC is authoritative when exposed. Otherwise use one native battery;
+// changing selected identity starts a separate baseline automatically.
+func (f *pushSampleFilter) addSOC(all map[string]map[string]interface{}) {
 	systems := devices(all, "system")
-	systemSOC := false
+	if f.addSystemSOC(systems) {
+		return
+	}
+	batteries := devices(all, "battery")
+	selected := selectedBatteryInstance(systems, batteries)
+	if selected == "" && (strings.HasPrefix(f.changed, "battery/") || strings.HasPrefix(f.changed, "system/")) {
+		f.samples = append(f.samples, state.PushSample{Kind: "soc", ID: "battery/unknown"})
+	}
+	if selected != "" {
+		d := batteries[selected]
+		f.add("soc", "battery/"+selected, "Soc", d["Soc"], d != nil, 0, 100)
+	}
+}
+
+func (f *pushSampleFilter) addSystemSOC(systems map[string]leaves) bool {
 	for _, id := range sortedStringKeys(systems) {
 		if value, exists := systems[id]["Dc/Battery/Soc"]; exists {
-			add("soc", "system/"+id, "Dc/Battery/Soc", value, true, 0, 100)
-			systemSOC = true
+			f.add("soc", "system/"+id, "Dc/Battery/Soc", value, true, 0, 100)
+			return true
+		}
+	}
+	return false
+}
+
+func selectedBatteryInstance(systems map[string]leaves, batteries map[string]leaves) string {
+	selected := ""
+	for _, id := range sortedStringKeys(systems) {
+		if n, ok := systems[id].num("Dc/Battery/Instance"); ok && n >= 0 && n == float64(int(n)) {
+			selected = strconv.Itoa(int(n))
 			break
 		}
 	}
-	if !systemSOC {
-		batteries := devices(all, "battery")
-		selected := ""
-		for _, id := range sortedStringKeys(systems) {
-			if n, ok := systems[id].num("Dc/Battery/Instance"); ok && n >= 0 && n == float64(int(n)) {
-				selected = strconv.Itoa(int(n))
-				break
-			}
-		}
-		if selected == "" && len(batteries) == 1 {
-			for id := range batteries {
-				selected = id
-			}
-		}
-		if selected == "" && (strings.HasPrefix(changed, "battery/") || strings.HasPrefix(changed, "system/")) {
-			samples = append(samples, state.PushSample{Kind: "soc", ID: "battery/unknown"})
-		}
-		if selected != "" {
-			d := batteries[selected]
-			add("soc", "battery/"+selected, "Soc", d["Soc"], d != nil, 0, 100)
+	if selected == "" && len(batteries) == 1 {
+		for id := range batteries {
+			selected = id
 		}
 	}
-	if strings.HasSuffix(changed, "/Dc/Battery/Instance") {
-		samples = append(samples, state.PushSample{Kind: "soc", ID: "battery/selection"})
-	}
-	// A disconnect cannot leave the previous selected-device baseline alive.
-	if strings.HasSuffix(changed, "/Connected") {
-		parts := strings.Split(changed, "/")
-		if len(parts) == 3 && parts[0] == "evcharger" {
-			samples = append(samples, state.PushSample{Kind: "ev", ID: parts[0] + "/" + parts[1]})
-		}
-		if len(parts) == 3 && (parts[0] == "battery" || parts[0] == "system") {
-			samples = append(samples, state.PushSample{Kind: "soc", ID: parts[0] + "/" + parts[1]})
-		}
-	}
-
-	return samples
+	return selected
 }
+
+func (f *pushSampleFilter) addConnectedInvalidations() {
+	if !strings.HasSuffix(f.changed, "/Connected") {
+		return
+	}
+	parts := strings.Split(f.changed, "/")
+	if len(parts) != 3 {
+		return
+	}
+	switch parts[0] {
+	case "evcharger":
+		f.samples = append(f.samples, state.PushSample{Kind: "ev", ID: parts[0] + "/" + parts[1]})
+	case "battery", "system":
+		f.samples = append(f.samples, state.PushSample{Kind: "soc", ID: parts[0] + "/" + parts[1]})
+	}
+}
+
 func pushSamples(samples []state.PushSample) []push.Sample {
 	result := make([]push.Sample, 0, len(samples))
 	for _, sample := range samples {

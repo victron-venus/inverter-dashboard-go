@@ -17,18 +17,20 @@ COPY . .
 ARG TARGETOS
 ARG TARGETARCH
 RUN package_version="$(tr -d '\r\n' < VERSION)" \
-    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s -X main.Version=${package_version}" -o inverter-dashboard .
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+        -ldflags="-w -s -X main.Version=${package_version}" \
+        -o inverter-dashboard .
 
 # Runtime stage - match Python slim image
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-# Install ca-certificates for HTTPS calls
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create app user and group (match Python non-root)
-RUN groupadd -r app && useradd -r -g app app
+# Install ca-certificates for HTTPS calls and create the app user and group
+# (match Python non-root).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r app \
+    && useradd -r -g app app
 
 WORKDIR /app
 

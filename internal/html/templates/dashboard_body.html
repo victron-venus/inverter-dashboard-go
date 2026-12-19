@@ -8,26 +8,29 @@
 	<div class="card mb-2">
 		<div class="card-body py-1 px-2">
 			<div class="d-flex flex-wrap gap-1 align-items-center">
-				<div class="toggle-btn" :class="state.dry_run ? 'on' : 'off'" @click="send('dry_run')">
+				<div class="toggle-btn" :class="state.dry_run ? 'on' : 'off'" role="button" tabindex="0" @click="send('dry_run')" @keydown.enter="send('dry_run')" @keydown.space.prevent="send('dry_run')">
 					<i class="fas fa-flask me-1"></i>DRY
 				</div>
-				<div class="toggle-btn" :class="essClass" @click="send('ess_mode')">
+				<div class="toggle-btn" :class="essClass" role="button" tabindex="0" @click="send('ess_mode')" @keydown.enter="send('ess_mode')" @keydown.space.prevent="send('ess_mode')">
 					<i class="fas fa-bolt me-1"></i>{{ essText }}
 				</div>
 				<div class="vr mx-1" style="border-left:1px solid #ccc;height:16px;"></div>
 				<template v-for="slot in MAX_HEADER_SLOTS" :key="`hslot-${slot}`">
 				<div v-if="getHeaderToggle(slot-1)"
 				class="toggle-btn" :class="state.booleans[getHeaderToggle(slot-1).state_key] ? 'on' : 'off'"
-				@click="send('toggle', {entity: getHeaderToggle(slot-1).entity})">
+				role="button" tabindex="0"
+				@click="send('toggle', {entity: getHeaderToggle(slot-1).entity})"
+				@keydown.enter="send('toggle', {entity: getHeaderToggle(slot-1).entity})"
+				@keydown.space.prevent="send('toggle', {entity: getHeaderToggle(slot-1).entity})">
 				{{ getHeaderToggle(slot-1).label }}
 				</div>
 				</template>
 				<div class="ms-auto d-flex gap-1">
-					<div class="toggle-btn" :class="hasUpdate ? 'update' : 'off'" @click="checkOrUpdate" :title="updateTitle">
+					<div class="toggle-btn" :class="hasUpdate ? 'update' : 'off'" role="button" tabindex="0" @click="checkOrUpdate" @keydown.enter="checkOrUpdate" @keydown.space.prevent="checkOrUpdate" :title="updateTitle">
 						<i class="fas fa-sync me-1" :class="{'fa-spin': updating}"></i>
 						{{ updateBtnText }}
 					</div>
-					<div class="toggle-btn" @click="toggleTheme" id="theme-btn">
+					<div class="toggle-btn" role="button" tabindex="0" @click="toggleTheme" @keydown.enter="toggleTheme" @keydown.space.prevent="toggleTheme" id="theme-btn">
 						<i class="fas" :class="isDark ? 'fa-sun' : 'fa-moon'"></i>
 					</div>
 				</div>
@@ -103,8 +106,8 @@
 					<div class="d-flex justify-content-between align-items-center">
 						<div class="fw-bold" :style="{color: state.water_valve ? '#f44336' : '#4caf50'}">{{ state.water_level || 0 }} cm</div>
 						<div class="d-flex gap-1">
-							<div class="toggle-btn" :class="state.pump_switch ? 'on' : 'off'" @click="send('toggle', {entity:'switch.pump_switch'})">PUMP</div>
-							<div class="toggle-btn" :class="state.water_valve ? 'on' : 'off'" @click="send('toggle', {entity:'switch.shutoff_valve'})">VALVE</div>
+							<div class="toggle-btn" :class="state.pump_switch ? 'on' : 'off'" role="button" tabindex="0" @click="send('toggle', {entity:'switch.pump_switch'})" @keydown.enter="send('toggle', {entity:'switch.pump_switch'})" @keydown.space.prevent="send('toggle', {entity:'switch.pump_switch'})">PUMP</div>
+							<div class="toggle-btn" :class="state.water_valve ? 'on' : 'off'" role="button" tabindex="0" @click="send('toggle', {entity:'switch.shutoff_valve'})" @keydown.enter="send('toggle', {entity:'switch.shutoff_valve'})" @keydown.space.prevent="send('toggle', {entity:'switch.shutoff_valve'})">VALVE</div>
 						</div>
 					</div>
 				</div>
@@ -147,7 +150,10 @@
 				<template v-for="slot in MAX_HOME_SLOTS" :key="`slot-${slot}`">
 				<div v-if="getHomeButton(slot-1)" class="toggle-btn"
 				:class="getHomeButtonState(slot-1)"
-				@click="send('toggle', {entity: getHomeButton(slot-1).entity})">{{ getHomeButton(slot-1).label }}</div>
+				role="button" tabindex="0"
+				@click="send('toggle', {entity: getHomeButton(slot-1).entity})"
+				@keydown.enter="send('toggle', {entity: getHomeButton(slot-1).entity})"
+				@keydown.space.prevent="send('toggle', {entity: getHomeButton(slot-1).entity})">{{ getHomeButton(slot-1).label }}</div>
 				</template>
 					</div>
 				</div>

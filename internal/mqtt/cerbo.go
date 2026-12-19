@@ -19,6 +19,12 @@ import (
 
 const keepaliveInterval = 20 * time.Second
 
+const (
+	dcVoltagePath   = "Dc/0/Voltage"
+	dcCurrentPath   = "Dc/0/Current"
+	powerPathSuffix = "/Power"
+)
+
 var inverterStates = map[int]string{0: "Off", 1: "Low Power", 2: "Fault", 3: "Bulk", 4: "Absorption", 5: "Float", 6: "Storage", 7: "Equalize", 8: "Passthru", 9: "Inverting", 10: "Power assist", 11: "Power supply", 252: "External control"}
 
 // CerboOptions selects explicitly configured device instances; zero is a valid instance.
@@ -127,8 +133,8 @@ func (d leaves) dcPower() (float64, bool) {
 	if n, ok := d.num("Dc/0/Power"); ok {
 		return n, true
 	}
-	v, hv := d.num("Dc/0/Voltage")
-	i, hi := d.num("Dc/0/Current")
+	v, hv := d.num(dcVoltagePath)
+	i, hi := d.num(dcCurrentPath)
 	return v * i, hv && hi
 }
 func (d leaves) enabled() bool {
@@ -190,44 +196,79 @@ func firstLeaf(ds map[string]leaves, path string) (float64, bool, bool) {
 // Metadata alone never claims an unrelated scalar measurement.
 func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[string]interface{} {
 	out := map[string]interface{}{}
-	put := func(key string, n float64, ok bool) {
-		if ok {
-			out[key] = n
-		}
-	}
 	sys, grid, vebus := devices(all, "system"), devices(all, "grid"), devices(all, "vebus")
 	for phase := 1; phase <= 3; phase++ {
-		p := fmt.Sprintf("L%d", phase)
-		n, ok, seen := firstLeaf(sys, "Ac/Grid/"+p+"/Power")
-		if !seen {
-			n, ok, seen = firstLeaf(grid, "Ac/"+p+"/Power")
-		}
-		if !seen { // Active input is grid only when systemcalc identifies it as mains/shore.
-			input, known := firstNum(sys, "Ac/ActiveIn/Source")
-			if known && (input == 1 || input == 3) {
-				for _, id := range sortedStringKeys(vebus) {
-					d := vebus[id]
-					if connected, known := d.num("Ac/ActiveIn/Connected"); known && connected == 0 {
-						continue
-					}
-					if n, ok = d.num("Ac/ActiveIn/"+p+"/P", "Ac/ActiveIn/"+p+"/Power"); ok {
-						break
-					}
-				}
-			}
-		}
-		if seen || ok {
-			out[fmt.Sprintf("grid_l%d_available", phase)] = ok
-		}
-		put(fmt.Sprintf("g%d", phase), n, ok)
-		n, ok = firstNum(sys, "Ac/Consumption/"+p+"/Power")
-		if !ok { // Some systemcalc versions publish input/output consumption separately.
-			a, ha := firstNum(sys, "Ac/ConsumptionOnInput/"+p+"/Power")
-			b, hb := firstNum(sys, "Ac/ConsumptionOnOutput/"+p+"/Power")
-			n, ok = a+b, ha || hb
-		}
-		put(fmt.Sprintf("t%d", phase), n, ok)
+		overlayGridPhase(out, sys, grid, vebus, phase)
 	}
+	overlayPhaseTotals(out, grid)
+	overlayVebus(out, vebus)
+
+	bats := devices(all, "battery")
+	overlayBatteries(out, bats)
+	battery, shunt := selectBattery(sys, bats)
+	overlayBatteryMetrics(out, sys, battery, shunt)
+
+	mpptTotal, hasMPPT, pvTotal, hasPV := overlayChargers(out, all)
+	overlaySolarTotals(out, sys, mpptTotal, hasMPPT, pvTotal, hasPV)
+	overlayLoads(out, all)
+	overlayTankPump(out, all, o)
+	applyEVOverlay(all, o, out)
+	applyESSOverlay(all, out)
+	return out
+}
+
+func putIf(out map[string]interface{}, key string, n float64, ok bool) {
+	if ok {
+		out[key] = n
+	}
+}
+
+func overlayGridPhase(out map[string]interface{}, sys, grid, vebus map[string]leaves, phase int) {
+	p := fmt.Sprintf("L%d", phase)
+	n, ok, seen := firstLeaf(sys, "Ac/Grid/"+p+powerPathSuffix)
+	if !seen {
+		n, ok, seen = firstLeaf(grid, "Ac/"+p+powerPathSuffix)
+	}
+	if !seen {
+		n, ok = activeInputPower(sys, vebus, p)
+	}
+	if seen || ok {
+		out[fmt.Sprintf("grid_l%d_available", phase)] = ok
+	}
+	putIf(out, fmt.Sprintf("g%d", phase), n, ok)
+	n, ok = consumptionPower(sys, p)
+	putIf(out, fmt.Sprintf("t%d", phase), n, ok)
+}
+
+func activeInputPower(sys, vebus map[string]leaves, p string) (float64, bool) {
+	// Active input is grid only when systemcalc identifies it as mains/shore.
+	input, known := firstNum(sys, "Ac/ActiveIn/Source")
+	if !known || (input != 1 && input != 3) {
+		return 0, false
+	}
+	for _, id := range sortedStringKeys(vebus) {
+		d := vebus[id]
+		if connected, known := d.num("Ac/ActiveIn/Connected"); known && connected == 0 {
+			continue
+		}
+		if n, ok := d.num("Ac/ActiveIn/"+p+"/P", "Ac/ActiveIn/"+p+powerPathSuffix); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func consumptionPower(sys map[string]leaves, p string) (float64, bool) {
+	if n, ok := firstNum(sys, "Ac/Consumption/"+p+powerPathSuffix); ok {
+		return n, true
+	}
+	// Some systemcalc versions publish input/output consumption separately.
+	a, ha := firstNum(sys, "Ac/ConsumptionOnInput/"+p+powerPathSuffix)
+	b, hb := firstNum(sys, "Ac/ConsumptionOnOutput/"+p+powerPathSuffix)
+	return a + b, ha || hb
+}
+
+func overlayPhaseTotals(out map[string]interface{}, grid map[string]leaves) {
 	for _, group := range []struct{ prefix, total string }{{"g", "gt"}, {"t", "tt"}} {
 		total, have := 0.0, false
 		for phase := 1; phase <= 3; phase++ {
@@ -239,10 +280,13 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 		if !have && group.total == "gt" && out["grid_l1_available"] == nil && out["grid_l2_available"] == nil && out["grid_l3_available"] == nil {
 			total, have = firstNum(grid, "Ac/Power")
 		}
-		put(group.total, total, have)
+		putIf(out, group.total, total, have)
 	}
+}
+
+func overlayVebus(out map[string]interface{}, vebus map[string]leaves) {
 	n, ok := firstNum(vebus, "Hub4/L1/AcPowerSetpoint")
-	put("setpoint", n, ok)
+	putIf(out, "setpoint", n, ok)
 	if code, ok := firstNum(vebus, "State"); ok {
 		name, known := inverterStates[int(code)]
 		if !known {
@@ -250,14 +294,15 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 		}
 		out["inverter_state"] = name
 	}
+}
 
-	bats := devices(all, "battery")
+func overlayBatteries(out map[string]interface{}, bats map[string]leaves) {
 	batteryList := []state.Battery{}
 	for _, id := range sortedStringKeys(bats) {
 		d := bats[id]
 		b := state.Battery{Instance: id, Name: deviceName(d, "Battery "+id), Serial: d.str("Serial"), TelemetryAvailable: map[string]bool{}}
-		b.Voltage, b.TelemetryAvailable["voltage"] = d.num("Dc/0/Voltage")
-		b.Current, b.TelemetryAvailable["current"] = d.num("Dc/0/Current")
+		b.Voltage, b.TelemetryAvailable["voltage"] = d.num(dcVoltagePath)
+		b.Current, b.TelemetryAvailable["current"] = d.num(dcCurrentPath)
 		b.Power, b.TelemetryAvailable["power"] = d.dcPower()
 		b.SOC, b.TelemetryAvailable["soc"] = d.num("Soc")
 		if b.TelemetryAvailable["current"] {
@@ -281,8 +326,11 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 	if len(bats) > 0 {
 		out["batteries"] = batteryList
 	}
-	// Prefer the real SmartShunt for bank metrics, matching inverter-desktop.
-	// Never sum overlapping battery strings or virtual bank services.
+}
+
+// selectBattery prefers the real SmartShunt for bank metrics, matching
+// inverter-desktop. Never sum overlapping battery strings or virtual bank services.
+func selectBattery(sys map[string]leaves, bats map[string]leaves) (leaves, leaves) {
 	selected := ""
 	if n, ok := firstNum(sys, "Dc/Battery/Instance"); ok {
 		selected = strconv.Itoa(int(n))
@@ -292,7 +340,6 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 			selected = id
 		}
 	}
-	battery := bats[selected]
 	var shunt leaves
 	for _, id := range sortedStringKeys(bats) {
 		d := bats[id]
@@ -300,86 +347,104 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 			if shunt == nil {
 				shunt = d
 			}
-			if _, valid := d.num("Dc/0/Voltage"); valid {
+			if _, valid := d.num(dcVoltagePath); valid {
 				shunt = d
 				break
 			}
 		}
 	}
-	for _, f := range []struct{ key, alias, system, path string }{{"battery_voltage", "bv", "Voltage", "Dc/0/Voltage"}, {"battery_current", "bc", "Current", "Dc/0/Current"}, {"battery_power", "bp", "Power", "Dc/0/Power"}} {
-		n, ok := shunt.num(f.path)
-		if f.key == "battery_power" {
-			n, ok = shunt.dcPower()
-		}
-		if !ok {
-			n, ok = firstNum(sys, "Dc/Battery/"+f.system)
-		}
-		if !ok {
-			if f.key == "battery_power" {
-				n, ok = battery.dcPower()
-			} else {
-				n, ok = battery.num(f.path)
-			}
-		}
-		put(f.key, n, ok)
-		put(f.alias, n, ok)
-		if f.key == "battery_voltage" {
-			voltage, known := shunt.num("Dc/0/Voltage")
-			if !known {
-				voltage, known = firstNum(sys, "Dc/Battery/Voltage")
-			}
-			if known {
-				out["battery_soc"] = VoltageSOC(voltage)
-			}
-		}
-	}
+	return bats[selected], shunt
+}
 
-	mppts, pvs := devices(all, "solarcharger"), devices(all, "pvinverter")
-	mpptTotal, pvTotal := 0.0, 0.0
-	hasMPPT, hasPV := false, false
-	for _, group := range []struct {
-		ds   map[string]leaves
-		kind string
-	}{{mppts, "mppt"}, {pvs, "pv"}} {
-		list := []state.Charger{}
-		powers := []float64{}
-		for _, id := range sortedStringKeys(group.ds) {
-			d := group.ds[id]
-			ch := state.Charger{Instance: id, Name: deviceName(d, map[string]string{"mppt": "Solar charger ", "pv": "PV inverter "}[group.kind]+id), Serial: d.str("Serial"), TelemetryAvailable: map[string]bool{}}
-			if group.kind == "mppt" {
-				ch.Power, ok = d.num("Yield/Power")
-				if !ok {
-					ch.Power, ok = d.dcPower()
-				}
-				ch.PVVoltage, ch.TelemetryAvailable["pv_voltage"] = d.num("Pv/V")
-				ch.Current, ch.TelemetryAvailable["current"] = d.num("Dc/0/Current")
-			} else {
-				ch.Power, ok = d.acPower()
-				ch.PVVoltage, ch.TelemetryAvailable["pv_voltage"] = d.num("Ac/L1/Voltage")
-				ch.Current, ch.TelemetryAvailable["current"] = d.num("Ac/L1/Current")
-			}
-			ch.TelemetryAvailable["power"] = ok
-			list = append(list, ch)
-			if ok {
-				powers = append(powers, ch.Power)
-				if group.kind == "mppt" {
-					mpptTotal += ch.Power
-					hasMPPT = true
-				} else {
-					pvTotal += ch.Power
-					hasPV = true
-				}
-			}
-		}
-		if len(group.ds) > 0 {
-			if group.kind == "mppt" {
-				out["mppt_chargers"] = list
-				out["mppt_individual"] = powers
-			} else {
-				out["pv_inverters"] = list
-			}
+func overlayBatteryMetrics(out map[string]interface{}, sys map[string]leaves, battery, shunt leaves) {
+	for _, f := range []struct{ key, alias, system, path string }{{"battery_voltage", "bv", "Voltage", dcVoltagePath}, {"battery_current", "bc", "Current", dcCurrentPath}, {"battery_power", "bp", "Power", "Dc/0/Power"}} {
+		n, ok := batteryMetric(sys, battery, shunt, f.key, f.system, f.path)
+		putIf(out, f.key, n, ok)
+		putIf(out, f.alias, n, ok)
+		if f.key == "battery_voltage" {
+			setBatterySOC(out, sys, shunt)
 		}
 	}
+}
+
+func batteryMetric(sys map[string]leaves, battery, shunt leaves, key, system, path string) (float64, bool) {
+	n, ok := shunt.num(path)
+	if key == "battery_power" {
+		n, ok = shunt.dcPower()
+	}
+	if !ok {
+		n, ok = firstNum(sys, "Dc/Battery/"+system)
+	}
+	if !ok {
+		if key == "battery_power" {
+			return battery.dcPower()
+		}
+		return battery.num(path)
+	}
+	return n, ok
+}
+
+func setBatterySOC(out map[string]interface{}, sys map[string]leaves, shunt leaves) {
+	voltage, known := shunt.num(dcVoltagePath)
+	if !known {
+		voltage, known = firstNum(sys, "Dc/Battery/Voltage")
+	}
+	if known {
+		out["battery_soc"] = VoltageSOC(voltage)
+	}
+}
+
+func overlayChargers(out map[string]interface{}, all map[string]map[string]interface{}) (mpptTotal float64, hasMPPT bool, pvTotal float64, hasPV bool) {
+	mppts, pvs := devices(all, "solarcharger"), devices(all, "pvinverter")
+	mpptTotal, hasMPPT = overlayChargerGroup(out, "mppt", mppts)
+	pvTotal, hasPV = overlayChargerGroup(out, "pv", pvs)
+	return mpptTotal, hasMPPT, pvTotal, hasPV
+}
+
+func overlayChargerGroup(out map[string]interface{}, kind string, ds map[string]leaves) (float64, bool) {
+	list := []state.Charger{}
+	powers := []float64{}
+	total, have := 0.0, false
+	for _, id := range sortedStringKeys(ds) {
+		ch, ok := buildCharger(kind, id, ds[id])
+		list = append(list, ch)
+		if ok {
+			powers = append(powers, ch.Power)
+			total += ch.Power
+			have = true
+		}
+	}
+	if len(ds) > 0 {
+		if kind == "mppt" {
+			out["mppt_chargers"] = list
+			out["mppt_individual"] = powers
+		} else {
+			out["pv_inverters"] = list
+		}
+	}
+	return total, have
+}
+
+func buildCharger(kind, id string, d leaves) (state.Charger, bool) {
+	ch := state.Charger{Instance: id, Name: deviceName(d, map[string]string{"mppt": "Solar charger ", "pv": "PV inverter "}[kind]+id), Serial: d.str("Serial"), TelemetryAvailable: map[string]bool{}}
+	var ok bool
+	if kind == "mppt" {
+		ch.Power, ok = d.num("Yield/Power")
+		if !ok {
+			ch.Power, ok = d.dcPower()
+		}
+		ch.PVVoltage, ch.TelemetryAvailable["pv_voltage"] = d.num("Pv/V")
+		ch.Current, ch.TelemetryAvailable["current"] = d.num(dcCurrentPath)
+	} else {
+		ch.Power, ok = d.acPower()
+		ch.PVVoltage, ch.TelemetryAvailable["pv_voltage"] = d.num("Ac/L1/Voltage")
+		ch.Current, ch.TelemetryAvailable["current"] = d.num("Ac/L1/Current")
+	}
+	ch.TelemetryAvailable["power"] = ok
+	return ch, ok
+}
+
+func overlaySolarTotals(out map[string]interface{}, sys map[string]leaves, mpptTotal float64, hasMPPT bool, pvTotal float64, hasPV bool) {
 	// System totals cover the complete installation, even while only a subset
 	// of individual devices has published its first samples.
 	if n, ok := firstNum(sys, "Dc/Pv/Power"); ok {
@@ -388,7 +453,7 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 	systemPV, hasSystemPV := 0.0, false
 	for _, location := range []string{"PvOnGrid", "PvOnOutput", "PvOnGenset"} {
 		for phase := 1; phase <= 3; phase++ {
-			if n, ok := firstNum(sys, fmt.Sprintf("Ac/%s/L%d/Power", location, phase)); ok {
+			if n, ok := firstNum(sys, fmt.Sprintf("Ac/%s/L%d%s", location, phase, powerPathSuffix)); ok {
 				systemPV += n
 				hasSystemPV = true
 			}
@@ -397,27 +462,31 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 	if hasSystemPV {
 		pvTotal, hasPV = systemPV, true
 	}
-	put("mppt_total", mpptTotal, hasMPPT)
-	put("pv_total", mpptTotal, hasMPPT)
-	put("pv_inverter_total", pvTotal, hasPV)
+	putIf(out, "mppt_total", mpptTotal, hasMPPT)
+	putIf(out, "pv_total", mpptTotal, hasMPPT)
+	putIf(out, "pv_inverter_total", pvTotal, hasPV)
 	if hasMPPT || hasPV {
 		out["solar_total"] = mpptTotal + pvTotal
 	}
+}
 
+func overlayLoads(out map[string]interface{}, all map[string]map[string]interface{}) {
 	loads, loadNames := map[string]float64{}, map[string]string{}
 	ac := devices(all, "acload")
 	for _, id := range sortedStringKeys(ac) {
 		d := ac[id]
 		if p, ok := d.acPower(); ok {
-			name := deviceName(d, "AC Load "+id)
 			loads[id] = p
-			loadNames[id] = name
+			loadNames[id] = deviceName(d, "AC Load "+id)
 		}
 	}
 	if len(ac) > 0 {
 		out["loads"] = loads
 		out["load_names"] = loadNames
 	}
+}
+
+func overlayTankPump(out map[string]interface{}, all map[string]map[string]interface{}, o CerboOptions) {
 	for _, f := range []struct {
 		kind      string
 		inst      int
@@ -426,26 +495,27 @@ func cerboOverlay(all map[string]map[string]interface{}, o CerboOptions) map[str
 	}{{"tank", o.TankInstance, "Level", "water_level", 1}, {"pump", o.PumpInstance, "State", "pump_switch", 1}, {"pump", o.ValveInstance, "State", "water_valve", 1}, {"pump", o.PumpInstance, "Mode", "pump_mode", 1}, {"pump", o.ValveInstance, "Mode", "water_valve_mode", 1}} {
 		d := devices(all, f.kind)[strconv.Itoa(f.inst)]
 		if n, ok := d.num(f.path); ok {
-			switch f.key {
-			case "pump_switch", "water_valve":
-				if n == 0 || n == 1 {
-					out[f.key] = n == 1
-				}
-			case "pump_mode", "water_valve_mode":
-				if n >= 0 && n <= 2 && n == math.Trunc(n) {
-					out[f.key] = int(n)
-				}
-			default:
-				out[f.key] = n * f.scale
-			}
+			applyTankPumpValue(out, f.key, n, f.scale)
 		}
 	}
 	if mode, ok := out["pump_mode"]; ok {
 		out["water_pump_mode"] = mode
 	}
-	applyEVOverlay(all, o, out)
-	applyESSOverlay(all, out)
-	return out
+}
+
+func applyTankPumpValue(out map[string]interface{}, key string, n, scale float64) {
+	switch key {
+	case "pump_switch", "water_valve":
+		if n == 0 || n == 1 {
+			out[key] = n == 1
+		}
+	case "pump_mode", "water_valve_mode":
+		if n >= 0 && n <= 2 && n == math.Trunc(n) {
+			out[key] = int(n)
+		}
+	default:
+		out[key] = n * scale
+	}
 }
 
 func (c *Client) options() CerboOptions {
@@ -579,12 +649,7 @@ func (c *Client) handleCerboDevice(topic string, payload []byte) bool {
 	c.initCerboMaps()
 	kind, instance := parts[2], parts[3]
 	if len(payload) == 0 { // dbus-flashmq emits empty payloads when a service disappears.
-		for path := range c.cerboLeaves[kind] {
-			if strings.HasPrefix(path, instance+"/") {
-				delete(c.cerboLeaves[kind], path)
-			}
-		}
-		c.applyCerboOverlays()
+		c.removeCerboInstance(kind, instance)
 		return true
 	}
 	if len(parts) < 5 {
@@ -595,6 +660,26 @@ func (c *Client) handleCerboDevice(topic string, payload []byte) bool {
 		return false
 	}
 	path := strings.Join(parts[4:], "/")
+	value, ok = normalizeCerboValue(path, value)
+	if !ok {
+		return false
+	}
+	c.storeCerboLeaf(kind, instance, path, value)
+	return true
+}
+
+func (c *Client) removeCerboInstance(kind, instance string) {
+	for path := range c.cerboLeaves[kind] {
+		if strings.HasPrefix(path, instance+"/") {
+			delete(c.cerboLeaves[kind], path)
+		}
+	}
+	c.applyCerboOverlays()
+}
+
+// normalizeCerboValue validates a decoded leaf value and returns the value to
+// store, or false when the path cannot accept it.
+func normalizeCerboValue(path string, value interface{}) (interface{}, bool) {
 	if path == "Connected" && value != nil {
 		if n, ok := number(value); !ok || (n != 0 && n != 1) {
 			value = nil
@@ -602,18 +687,23 @@ func (c *Client) handleCerboDevice(topic string, payload []byte) bool {
 	}
 	// Numeric paths accept JSON numbers only. Metadata accepts strings; a null
 	// explicitly invalidates either. Booleans/numeric strings are not readings.
-	if value != nil {
-		switch value.(type) {
-		case string:
-			if !strings.HasSuffix(path, "Name") && path != "Serial" && !strings.HasSuffix(path, "CellId") && path != "Dc/Battery/BatteryService" {
-				return false
-			}
-		default:
-			if _, ok := number(value); !ok {
-				return false
-			}
+	if value == nil {
+		return nil, true
+	}
+	switch value.(type) {
+	case string:
+		if !strings.HasSuffix(path, "Name") && path != "Serial" && !strings.HasSuffix(path, "CellId") && path != "Dc/Battery/BatteryService" {
+			return nil, false
+		}
+	default:
+		if _, ok := number(value); !ok {
+			return nil, false
 		}
 	}
+	return value, true
+}
+
+func (c *Client) storeCerboLeaf(kind, instance, path string, value interface{}) {
 	if c.cerboLeaves[kind] == nil {
 		c.cerboLeaves[kind] = map[string]interface{}{}
 	}
@@ -629,8 +719,8 @@ func (c *Client) handleCerboDevice(topic string, payload []byte) bool {
 	c.cerboLeaves[kind][instance+"/"+path] = value
 	c.nativeLastSeen = time.Now()
 	c.applyCerboOverlays()
-	return true
 }
+
 func (c *Client) handleACLoad(topic string, payload []byte) bool {
 	return c.handleCerboDevice(topic, payload)
 }

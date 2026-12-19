@@ -27,45 +27,69 @@ func TestWebSocketOriginAndCorrelatedResult(t *testing.T) {
 	defer srv.Close()
 	for _, origin := range []string{"https://attacker.invalid", "null", srv.URL + "/path", srv.URL + "?query=1", srv.URL + "#fragment", srv.URL, ""} {
 		t.Run(origin, func(t *testing.T) {
-			headers := http.Header{"Authorization": []string{"Bearer fixture"}, "X-Forwarded-Host": []string{"attacker.invalid"}}
-			if origin != "" {
-				headers.Set("Origin", origin)
-			}
-			conn, response, err := ws.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws", headers)
-			if response != nil && response.Body != nil {
-				defer func() { _ = response.Body.Close() }()
-			}
-			valid := origin == "" || origin == srv.URL
-			if (err == nil) != valid {
-				t.Fatalf("origin authorization error=%v", err)
-			}
-			if !valid {
+			conn := dialWebSocketOrigin(t, srv.URL, origin)
+			if conn == nil {
 				return
 			}
 			defer func() { _ = conn.Close() }()
-			var frame map[string]interface{}
-			if err := conn.ReadJSON(&frame); err != nil {
-				t.Fatal(err)
-			}
-			// Telemetry may arrive independently before a command response.
-			if err := BroadcastState(client, nil, homeassistant.Overlay{}); err != nil {
-				t.Fatal(err)
-			}
-			if err := conn.WriteJSON(map[string]interface{}{"action": "setpoint", "value": 3, "request_id": "request-one"}); err != nil {
-				t.Fatal(err)
-			}
-			frame = readCorrelatedCommand(t, conn, "request-one")
-			if frame["type"] != "command_result" || frame["request_id"] != "request-one" || frame["status"] != "accepted" {
-				t.Fatalf("unexpected scoped result: %v", frame)
-			}
-			if err := conn.WriteJSON(map[string]interface{}{"action": "toggle", "entity": "switch.unconfigured", "request_id": "request-two"}); err != nil {
-				t.Fatal(err)
-			}
-			frame = readCorrelatedCommand(t, conn, "request-two")
-			if frame["type"] != "command_error" || frame["request_id"] != "request-two" || strings.Contains(frame["error"].(string), "switch.unconfigured") {
-				t.Fatal("rejection missing correlation or exposed internal details")
-			}
+			verifyCorrelatedCommands(t, client, conn)
 		})
+	}
+}
+
+func dialWebSocketOrigin(t *testing.T, srvURL, origin string) *ws.Conn {
+	t.Helper()
+	headers := http.Header{"Authorization": []string{"Bearer fixture"}, "X-Forwarded-Host": []string{"attacker.invalid"}}
+	if origin != "" {
+		headers.Set("Origin", origin)
+	}
+	conn, response, err := ws.DefaultDialer.Dial("ws"+strings.TrimPrefix(srvURL, "http")+"/ws", headers)
+	if response != nil && response.Body != nil {
+		defer func() { _ = response.Body.Close() }()
+	}
+	valid := origin == "" || origin == srvURL
+	if (err == nil) != valid {
+		t.Fatalf("origin authorization error=%v", err)
+	}
+	if !valid {
+		return nil
+	}
+	return conn
+}
+
+func verifyCorrelatedCommands(t *testing.T, client *mockmqtt.Client, conn *ws.Conn) {
+	t.Helper()
+	var frame map[string]interface{}
+	if err := conn.ReadJSON(&frame); err != nil {
+		t.Fatal(err)
+	}
+	// Telemetry may arrive independently before a command response.
+	if err := BroadcastState(client, nil, homeassistant.Overlay{}); err != nil {
+		t.Fatal(err)
+	}
+	verifyAcceptedSetpoint(t, conn)
+	verifyUnconfiguredToggleRejection(t, conn)
+}
+
+func verifyAcceptedSetpoint(t *testing.T, conn *ws.Conn) {
+	t.Helper()
+	if err := conn.WriteJSON(map[string]interface{}{"action": "setpoint", "value": 3, "request_id": "request-one"}); err != nil {
+		t.Fatal(err)
+	}
+	frame := readCorrelatedCommand(t, conn, "request-one")
+	if frame["type"] != "command_result" || frame["request_id"] != "request-one" || frame["status"] != "accepted" {
+		t.Fatalf("unexpected scoped result: %v", frame)
+	}
+}
+
+func verifyUnconfiguredToggleRejection(t *testing.T, conn *ws.Conn) {
+	t.Helper()
+	if err := conn.WriteJSON(map[string]interface{}{"action": "toggle", "entity": "switch.unconfigured", "request_id": "request-two"}); err != nil {
+		t.Fatal(err)
+	}
+	frame := readCorrelatedCommand(t, conn, "request-two")
+	if frame["type"] != "command_error" || frame["request_id"] != "request-two" || strings.Contains(frame["error"].(string), "switch.unconfigured") {
+		t.Fatal("rejection missing correlation or exposed internal details")
 	}
 }
 

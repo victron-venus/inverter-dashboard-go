@@ -30,47 +30,55 @@ func ParsePlatformNotificationKey(key string) (uint32, uint32, string, bool) {
 
 // NativeNotificationLevel accepts the exact native 0/1/2 enum, including
 // numeric strings emitted by some gateways. Booleans and fractions are not enums.
-func NativeNotificationLevel(value any) (int, bool) {
-	var number float64
-	var text string
-	textValue := false
+func notificationNumber(value any) (number float64, text string, isText, ok bool) {
 	switch v := value.(type) {
 	case float64:
-		number = v
+		return v, "", false, true
 	case float32:
-		number = float64(v)
+		return float64(v), "", false, true
 	case int:
-		number = float64(v)
+		return float64(v), "", false, true
 	case int64:
-		number = float64(v)
+		return float64(v), "", false, true
 	case json.Number:
-		text, textValue = string(v), true
+		return 0, string(v), true, true
 	case string:
-		text, textValue = strings.TrimSpace(v), true
+		return 0, strings.TrimSpace(v), true, true
 	default:
+		return 0, "", false, false
+	}
+}
+
+func parseNotificationText(text string) (int, bool) {
+	number, err := strconv.ParseFloat(text, 64)
+	if err != nil || (number != 0 && number != 1 && number != 2) {
 		return 0, false
 	}
-	if textValue {
-		var err error
-		number, err = strconv.ParseFloat(text, 64)
-		if err != nil || (number != 0 && number != 1 && number != 2) {
-			return 0, false
-		}
-		if number == 0 {
-			// Underflow is not zero. Avoid expanding an attacker-controlled
-			// negative exponent merely to discover a nonzero fraction.
-			mantissa, _, _ := strings.Cut(strings.ToLower(text), "e")
-			for _, digit := range mantissa {
-				if digit >= '1' && digit <= '9' {
-					return 0, false
-				}
+	if number == 0 {
+		// Underflow is not zero. Avoid expanding an attacker-controlled
+		// negative exponent merely to discover a nonzero fraction.
+		mantissa, _, _ := strings.Cut(strings.ToLower(text), "e")
+		for _, digit := range mantissa {
+			if digit >= '1' && digit <= '9' {
+				return 0, false
 			}
-			return 0, true
 		}
-		exact, ok := new(big.Rat).SetString(text)
-		if !ok || !exact.IsInt() {
-			return 0, false
-		}
+		return 0, true
+	}
+	exact, ok := new(big.Rat).SetString(text)
+	if !ok || !exact.IsInt() {
+		return 0, false
+	}
+	return int(number), true
+}
+
+func NativeNotificationLevel(value any) (int, bool) {
+	number, text, isText, ok := notificationNumber(value)
+	if !ok {
+		return 0, false
+	}
+	if isText {
+		return parseNotificationText(text)
 	}
 	if math.IsNaN(number) || (number != 0 && number != 1 && number != 2) {
 		return 0, false
