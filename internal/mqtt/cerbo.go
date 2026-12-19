@@ -330,7 +330,7 @@ func overlayBatteries(out map[string]interface{}, bats map[string]leaves) {
 
 // selectBattery prefers the real SmartShunt for bank metrics, matching
 // inverter-desktop. Never sum overlapping battery strings or virtual bank services.
-func selectBattery(sys map[string]leaves, bats map[string]leaves) (leaves, leaves) {
+func selectBattery(sys, bats map[string]leaves) (leaves, leaves) {
 	selected := ""
 	if n, ok := firstNum(sys, "Dc/Battery/Instance"); ok {
 		selected = strconv.Itoa(int(n))

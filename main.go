@@ -610,7 +610,7 @@ func registerNotificationAssets(router *gin.Engine, readAsset func(string) ([]by
 
 }
 
-func startServer(server *gin.Engine, cfg *config.Config, sslCert string, sslKey string, logger *logging.Logger) {
+func startServer(server *gin.Engine, cfg *config.Config, sslCert, sslKey string, logger *logging.Logger) {
 	addr := fmt.Sprintf("%s:%d", cfg.Web.Host, cfg.Web.Port)
 	if sslCert != "" && sslKey != "" {
 		logger.Info(logging.DefaultContext().With("component", "http"), "Starting HTTPS web server", "addr", addr)

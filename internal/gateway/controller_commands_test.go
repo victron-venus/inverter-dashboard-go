@@ -19,22 +19,22 @@ func TestOverrideSingleDispatchRequiresExactAckUnderOneDeadline(t *testing.T) {
 }
 
 func runOverrideCase(t *testing.T, reason string) {
-	var posts atomic.Int32
-	var gets atomic.Int32
-	var client *Client
+	state := &overrideState{}
 	var value any = 42
 	if reason == "stop" {
 		value = nil
 	}
+	request := overrideRequest{reason: reason, value: value}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleOverrideRequest(t, w, r, reason, value, &posts, &gets, &client)
+		handleOverrideRequest(t, w, r, request, state)
 	}))
 	defer srv.Close()
 	var err error
-	client, err = NewClient(Config{URL: srv.URL, APIToken: "fixture"}, nil, nil)
+	state.client, err = NewClient(Config{URL: srv.URL, APIToken: "fixture"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	client := state.client
 	client.http.Transport = srv.Client().Transport
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
@@ -44,10 +44,10 @@ func runOverrideCase(t *testing.T, reason string) {
 	if (err == nil) != want {
 		t.Fatalf("error=%v", err)
 	}
-	if posts.Load() > 1 {
+	if state.posts.Load() > 1 {
 		t.Fatal("command retried")
 	}
-	if (reason == "unsupported" || reason == "stopped" || reason == "slowpreflight") && posts.Load() != 0 {
+	if (reason == "unsupported" || reason == "stopped" || reason == "slowpreflight") && state.posts.Load() != 0 {
 		t.Fatal("preflight failure dispatched")
 	}
 	if time.Since(start) > 700*time.Millisecond {
@@ -55,12 +55,23 @@ func runOverrideCase(t *testing.T, reason string) {
 	}
 }
 
-func handleOverrideRequest(t *testing.T, w http.ResponseWriter, r *http.Request, reason string, value any, posts, gets *atomic.Int32, client **Client) {
+type overrideRequest struct {
+	reason string
+	value  any
+}
+
+type overrideState struct {
+	posts  atomic.Int32
+	gets   atomic.Int32
+	client *Client
+}
+
+func handleOverrideRequest(t *testing.T, w http.ResponseWriter, r *http.Request, request overrideRequest, state *overrideState) {
 	if r.Method == http.MethodPost {
-		handleOverridePost(t, w, r, posts)
+		handleOverridePost(t, w, r, &state.posts)
 		return
 	}
-	handleOverrideSnapshot(t, w, r, reason, value, gets, client)
+	handleOverrideSnapshot(t, w, r, request, state)
 }
 
 func handleOverridePost(t *testing.T, w http.ResponseWriter, r *http.Request, posts *atomic.Int32) {
@@ -73,17 +84,17 @@ func handleOverridePost(t *testing.T, w http.ResponseWriter, r *http.Request, po
 	w.WriteHeader(204)
 }
 
-func handleOverrideSnapshot(t *testing.T, w http.ResponseWriter, r *http.Request, reason string, value any, gets *atomic.Int32, client **Client) {
-	n := gets.Add(1)
-	if reason == "slowpreflight" || reason == "slowack" && n > 1 {
+func handleOverrideSnapshot(t *testing.T, w http.ResponseWriter, r *http.Request, request overrideRequest, state *overrideState) {
+	n := state.gets.Add(1)
+	if request.reason == "slowpreflight" || request.reason == "slowack" && n > 1 {
 		waitForRequestOrTimeout(r)
 		return
 	}
-	status := overrideStatus(reason, value, n)
-	if reason == "stopped" {
-		(*client).Stop()
+	status := overrideStatus(request.reason, request.value, n)
+	if request.reason == "stopped" {
+		state.client.Stop()
 	}
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{"capabilities": map[string]bool{"setpoint_override": reason != "unsupported"}, "inverter": map[string]interface{}{"setpoint_override": status, "dry_run": true}})
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"capabilities": map[string]bool{"setpoint_override": request.reason != "unsupported"}, "inverter": map[string]interface{}{"setpoint_override": status, "dry_run": true}})
 }
 
 func waitForRequestOrTimeout(r *http.Request) {

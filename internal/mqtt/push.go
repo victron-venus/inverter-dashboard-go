@@ -171,7 +171,7 @@ func (f *pushSampleFilter) addSystemSOC(systems map[string]leaves) bool {
 	return false
 }
 
-func selectedBatteryInstance(systems map[string]leaves, batteries map[string]leaves) string {
+func selectedBatteryInstance(systems, batteries map[string]leaves) string {
 	selected := ""
 	for _, id := range sortedStringKeys(systems) {
 		if n, ok := systems[id].num("Dc/Battery/Instance"); ok && n >= 0 && n == float64(int(n)) {

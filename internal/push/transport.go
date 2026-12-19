@@ -103,7 +103,7 @@ var blockedNetworks = []netip.Prefix{
 
 func publicAddress(address netip.Addr) bool {
 	address = address.Unmap()
-	if address.Is6() && !netip.MustParsePrefix("2000::/3").Contains(address) {
+	if address.Is6() && !netip.MustParsePrefix("2000::/3").Contains(address) { // NOSONAR(S1313)
 		return false
 	}
 	if !address.IsValid() || !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() || address.Zone() != "" {
