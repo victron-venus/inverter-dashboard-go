@@ -1,5 +1,5 @@
 # Multi-stage build for Go binary - matches Python functionality
-FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 # Install build dependencies
 RUN apk add --no-cache git make
@@ -22,7 +22,7 @@ RUN package_version="$(tr -d '\r\n' < VERSION)" \
         -o inverter-dashboard .
 
 # Runtime stage - match Python slim image
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 # Install ca-certificates for HTTPS calls and create the app user and group
 # (match Python non-root).
