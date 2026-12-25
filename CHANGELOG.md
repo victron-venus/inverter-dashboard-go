@@ -5,6 +5,80 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.20] - Unreleased
+
+### Changed
+
+- ci: render the toolkit pin at ff76c053 (#390)
+- ci: render the toolkit pin at 20b6abe6 (#389)
+- ci: render the toolkit pin at 7bfbe9d9 (#388)
+- ci: render the toolkit pin at 909a3f8a (#387)
+- ci: render the toolkit pin at 6c521c07 (#385)
+- ci: render the toolkit pin at 231c9f82 (#384)
+- chore(deps): update application dependencies (#383)
+- ci: render the toolkit pin at 15f3990e (#382)
+- ci: render the toolkit pin at d6d58413 (#381)
+- ci: render the toolkit pin at 9b25982f (#380)
+- ci: render the toolkit pin at e85d150a (#378)
+- ci: prove Safari fixture trust removal by outcome, not by the trust round-trip (#377)
+- ci: render the toolkit pin at f10f62fe (#376)
+- chore(deps): update application dependencies (#375)
+- chore(deps): update github actions and reusable workflows (#373)
+- ci: render the toolkit pin at e8b0536b (#374)
+- fix(settings): group consecutive same-type parameters in Init (#372)
+- ci: render the toolkit pin at cb4d137b (#371)
+- ci: render the toolkit pin at 24b1ed82 (#370)
+- ci: render the toolkit pin at f54b96a9 (#369)
+- fix: resolve SonarCloud findings in local sources and tests (#368)
+- ci: render the toolkit pin at 16fa162d (#367)
+- ci: render the toolkit pin at 938ad185 (#366)
+- ci: render the toolkit pin at fb307909 (#365)
+- ci: render the toolkit pin at ef16a77c (#364)
+- ci: render the toolkit pin at 9a977edb (#363)
+- ci: render the toolkit pin at 519b64d2 (#362)
+- ci: render the toolkit pin at 4f9519d2 (#361)
+- ci: render the toolkit pin at 193c1c98 (#360)
+- ci: render the toolkit pin at 5dbab6f5 (#359)
+- ci: render the toolkit pin at 83e3e723 (#357)
+- ci: render the toolkit pin at 6340be59 (#356)
+- ci: render at toolkit 89b4bf4a (#355)
+- chore(deps): update github actions and reusable workflows (#353)
+- chore(deps): update github actions and reusable workflows (#352)
+- ci: drop the CI SonarCloud scan and render at the ac435cf0 toolkit (#351)
+- ci: re-vendor onto the 955981c5 toolkit and its bundles (#349)
+- ci: re-render the release engine at the merged toolkit revision (#348)
+- chore(deps): update application dependencies (#347)
+- chore(deps): update github actions and reusable workflows (#345)
+- ci(sonar): analyze from GitHub Actions with an ephemeral token (#343)
+- chore(deps): refresh pip-compile outputs application dependencies (#346)
+- chore(ci): move the toolkit pin to 4978df4 (#344)
+- chore(ci): render the release tooling from the current toolkit revision (#342)
+- chore(deps): update application dependencies (#325)
+- ci: move the vendored toolkit files to the current revision (#341)
+- ci: align the remaining toolkit callers with the recorded revision (#340)
+- ci: move the CodeQL action onto the current patch release (#339)
+- ci: move the browser-engine caller onto the recorded toolkit revision (#338)
+- ci: declare the single-entry release queue and re-render the toolkit (#337)
+- chore(ci): retarget local workflow toolkit pins to current revision (#336)
+- ci: declare the single-entry release queue and re-render the toolkit (#335)
+- ci: declare the single-entry release queue and re-render the toolkit (#334)
+- chore(ci): sync the generated workflows to the current toolkit (#333)
+- chore(ci): pin the v0.1.17 toolkit revision and re-render (#332)
+- chore(ci): pin the v0.1.18 toolkit revision and re-render (#330)
+- chore(ci): pin the released toolkit revision and add the vendored drift check
+- fix(ci): let the release gate use the shared runner ladder (#328)
+- fix(build): move the Go toolchain to 1.27.5 (#327)
+- fix(release): publish stable without an environment reviewer rule (#326)
+- and 399 further commit(s) between `v1.9.19` and the default branch.
+
+### Upgrade
+
+TODO(release-owner)
+
+### Security
+
+TODO(release-owner)
+
 ## [1.9.19] - 2026-11-07
 
 ### Added
