@@ -62,7 +62,7 @@ jobs:
         run: node --test scripts/browser-scenarios-contract.test.cjs scripts/pwa_acceptance.test.cjs scripts/packaged_browser_contract.test.cjs
   browser-compatibility:
     name: Embedded frontend browser acceptance
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@4b3bddac920c8dba040c330ac1e5488b27b26110 # v0.1.21
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@6b70855d05f0fc2d731cdc3fd4ee04c05bc4ca3b # v0.1.21-beta.19
     permissions:
       contents: read
     with:
@@ -75,7 +75,7 @@ jobs:
       browser-extended: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.channel == '' || github.event.inputs.channel == 'rc')) }}
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/go-ci.yml@4b3bddac920c8dba040c330ac1e5488b27b26110 # v0.1.21
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/go-ci.yml@6b70855d05f0fc2d731cdc3fd4ee04c05bc4ca3b # v0.1.21-beta.19
     with:
       go-version: '1.27.5'
       # v1 cannot decode Go 1.27 export data; use the toolkit's pinned v2 toolchain.
